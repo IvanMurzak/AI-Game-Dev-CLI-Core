@@ -125,9 +125,11 @@ jobs:
         env:
           DOTNET_INSTALL_DIR: ${{ runner.environment == 'self-hosted' && format('{0}/dotnet', runner.temp) || '' }}
         with:
+          # 10.0.x: under a chain lock the leg builds RQL (net10.0), which the MCP-Plugin-dotnet twin consumes.
           dotnet-version: |
             8.0.x
             9.0.x
+            10.0.x
 
       - name: chain python (posix)
         if: runner.os != 'Windows' && env.CHAIN_PY == ''
