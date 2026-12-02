@@ -73,14 +73,14 @@ export async function checkForNpmUpdate(
   options: NpmUpdateCheckOptions,
 ): Promise<UpdateInfo | null> {
   if (!(options.interactive ?? process.stderr.isTTY === true)) return null;
-  const now = options.now ?? Date.now;
+  const now = (options.now ?? Date.now)();
   try {
     const cache = readUpdateCache(options.cacheFile);
     let latest = cache?.latestVersion;
-    if (!cache || now() - cache.lastChecked >= UPDATE_CHECK_INTERVAL_MS) {
-      writeUpdateCache(options.cacheFile, { latestVersion: latest, lastChecked: now() });
+    if (!cache || now - cache.lastChecked >= UPDATE_CHECK_INTERVAL_MS) {
+      writeUpdateCache(options.cacheFile, { latestVersion: latest, lastChecked: now });
       latest = await fetchLatestNpmVersion(options.packageName, options);
-      writeUpdateCache(options.cacheFile, { latestVersion: latest, lastChecked: now() });
+      writeUpdateCache(options.cacheFile, { latestVersion: latest, lastChecked: now });
     }
     return latest && isNewerVersion(currentVersion, latest) ? { current: currentVersion, latest } : null;
   } catch {
