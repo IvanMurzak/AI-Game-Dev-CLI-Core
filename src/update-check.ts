@@ -4,12 +4,13 @@ import { isNewerVersion, isNumericVersion } from "./semver.js";
 
 /**
  * The npm self-update check of the engine CLIs: the `latest` version of a package on the npm
- * registry, cached for a day in a small JSON file so a command does not wait on the network every
- * time. Rendering the notice (colours, wording) stays in each CLI.
+ * registry, asked at most once per {@link UPDATE_CHECK_INTERVAL_MS} (the attempt time is kept in a
+ * small JSON file, failed attempts included) and only in interactive runs, so an agent's tool call
+ * never waits on the network. Rendering the notice (colours, wording) stays in each CLI.
  */
 
-/** How long a cached `latest` version is trusted (24 h). */
-export const UPDATE_CHECK_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+/** Minimum time between two registry requests (1 h); a cached `latest` version is trusted that long. */
+export const UPDATE_CHECK_INTERVAL_MS = 60 * 60 * 1000;
 
 /** Network timeout of one registry request (ms). */
 export const UPDATE_CHECK_FETCH_TIMEOUT_MS = 3000;
@@ -44,35 +45,44 @@ export interface NpmUpdateCheckOptions extends FetchLatestNpmVersionOptions {
   packageName: string;
   /** The JSON cache file (e.g. `~/.unity-mcp-cli-update.json`). */
   cacheFile: string;
+  /**
+   * Whether a person can see the notice. Default: stderr (where the CLIs print it) is a terminal.
+   * When false nothing is read, written or fetched: piped and agent runs pay no update check.
+   */
+  interactive?: boolean;
   /** Clock seam for tests. */
   now?: () => number;
 }
 
 interface UpdateCache {
-  latestVersion: string;
+  /** Absent until a request has succeeded. */
+  latestVersion?: string;
+  /** When the registry was last asked, whether or not it answered (ms since epoch). */
   lastChecked: number;
 }
 
 /**
- * Whether a newer version of the package than `currentVersion` is published: from the cache when
- * it is younger than {@link UPDATE_CHECK_CACHE_TTL_MS}, else from the registry (then the cache is
- * rewritten). `null` when the CLI is current. Never throws: any failure is `null`.
+ * Whether a newer version of the package than `currentVersion` is published. The registry is asked
+ * only when the last attempt is older than {@link UPDATE_CHECK_INTERVAL_MS}; the attempt is recorded
+ * before the request, so a failing or hanging registry (and parallel runs) cost one request per
+ * interval, not one per command. Otherwise the cached version answers. `null` when the CLI is
+ * current, the run is not interactive, or nothing is known. Never throws.
  */
 export async function checkForNpmUpdate(
   currentVersion: string,
   options: NpmUpdateCheckOptions,
 ): Promise<UpdateInfo | null> {
+  if (!(options.interactive ?? process.stderr.isTTY === true)) return null;
   const now = options.now ?? Date.now;
   try {
     const cache = readUpdateCache(options.cacheFile);
-    let latest: string;
-    if (cache && now() - cache.lastChecked < UPDATE_CHECK_CACHE_TTL_MS) {
-      latest = cache.latestVersion;
-    } else {
+    let latest = cache?.latestVersion;
+    if (!cache || now() - cache.lastChecked >= UPDATE_CHECK_INTERVAL_MS) {
+      writeUpdateCache(options.cacheFile, { latestVersion: latest, lastChecked: now() });
       latest = await fetchLatestNpmVersion(options.packageName, options);
       writeUpdateCache(options.cacheFile, { latestVersion: latest, lastChecked: now() });
     }
-    return isNewerVersion(currentVersion, latest) ? { current: currentVersion, latest } : null;
+    return latest && isNewerVersion(currentVersion, latest) ? { current: currentVersion, latest } : null;
   } catch {
     return null; // best-effort: an update check never disrupts the command
   }
@@ -81,13 +91,14 @@ export async function checkForNpmUpdate(
 function readUpdateCache(file: string): UpdateCache | null {
   try {
     const parsed = JSON.parse(fs.readFileSync(file, "utf-8")) as UpdateCache;
-    if (parsed.latestVersion && typeof parsed.lastChecked === "number" && isNumericVersion(parsed.latestVersion)) {
-      return parsed;
-    }
+    if (typeof parsed.lastChecked !== "number") return null;
+    const latestVersion = typeof parsed.latestVersion === "string" && isNumericVersion(parsed.latestVersion)
+      ? parsed.latestVersion
+      : undefined;
+    return { latestVersion, lastChecked: parsed.lastChecked };
   } catch {
-    // missing or corrupt: ignore
+    return null; // missing, unreadable or corrupt: ignore
   }
-  return null;
 }
 
 function writeUpdateCache(file: string, data: UpdateCache): void {
