@@ -24,7 +24,7 @@ import {
   stripToolName,
 } from "../src/index.js";
 import { compareNumericVersions } from "../src/semver.js";
-import { UPDATE_CHECK_CACHE_TTL_MS } from "../src/update-check.js";
+import { UPDATE_CHECK_INTERVAL_MS } from "../src/update-check.js";
 
 const created: string[] = [];
 function tempFile(name: string): string {
@@ -37,6 +37,11 @@ afterEach(() => {
   vi.restoreAllMocks();
   while (created.length) fs.rmSync(created.pop()!, { recursive: true, force: true });
 });
+
+const offline = (): typeof fetch =>
+  vi.fn(async () => {
+    throw new Error("offline");
+  }) as unknown as typeof fetch;
 
 function registry(version: string | undefined, status = 200): typeof fetch {
   return vi.fn(async () =>
@@ -91,42 +96,79 @@ describe("npm update check", () => {
     await expect(fetchLatestNpmVersion("x", { fetchImpl: registry(undefined) })).rejects.toThrow(/No version field/);
   });
 
+  /** An interactive check of version 1.0.0 (or `current`) of package `p`. */
+  const check = (o: Omit<Parameters<typeof checkForNpmUpdate>[1], "packageName">, current = "1.0.0") =>
+    checkForNpmUpdate(current, { packageName: "p", interactive: true, ...o });
+  const update = (latest: string) => ({ current: "1.0.0", latest });
+
   it("reports a newer version and caches it; a fresh cache answers without the network", async () => {
     const cacheFile = tempFile("cli-update.json");
-    const fetchImpl = registry("2.0.0");
     const now = () => 1_000_000;
-    expect(await checkForNpmUpdate("1.0.0", { packageName: "p", cacheFile, fetchImpl, now })).toEqual({
-      current: "1.0.0",
-      latest: "2.0.0",
-    });
+    expect(await check({ cacheFile, now, fetchImpl: registry("2.0.0") })).toEqual(update("2.0.0"));
     expect(JSON.parse(fs.readFileSync(cacheFile, "utf-8"))).toEqual({ latestVersion: "2.0.0", lastChecked: 1_000_000 });
 
-    const offline = vi.fn(async () => {
-      throw new Error("offline");
-    }) as unknown as typeof fetch;
-    expect(await checkForNpmUpdate("1.0.0", { packageName: "p", cacheFile, fetchImpl: offline, now })).toEqual({
-      current: "1.0.0",
-      latest: "2.0.0",
-    });
-    expect(offline).not.toHaveBeenCalled();
-    expect(await checkForNpmUpdate("2.0.0", { packageName: "p", cacheFile, fetchImpl: offline, now })).toBeNull();
+    const noNetwork = offline();
+    expect(await check({ cacheFile, now, fetchImpl: noNetwork })).toEqual(update("2.0.0"));
+    expect(await check({ cacheFile, now, fetchImpl: noNetwork }, "2.0.0")).toBeNull();
+    expect(noNetwork).not.toHaveBeenCalled();
   });
 
-  it("refetches once the cache is older than a day; ignores a corrupt cache; never throws", async () => {
+  it("asks the registry again only once the last attempt is an hour old", async () => {
     const cacheFile = tempFile("cli-update.json");
     fs.writeFileSync(cacheFile, JSON.stringify({ latestVersion: "2.0.0", lastChecked: 0 }));
     const fetchImpl = registry("3.0.0");
-    const later = () => UPDATE_CHECK_CACHE_TTL_MS + 1;
-    expect(await checkForNpmUpdate("1.0.0", { packageName: "p", cacheFile, fetchImpl, now: later })).toEqual({
-      current: "1.0.0",
-      latest: "3.0.0",
-    });
+    expect(await check({ cacheFile, fetchImpl, now: () => UPDATE_CHECK_INTERVAL_MS - 1 })).toEqual(update("2.0.0"));
+    expect(fetchImpl).not.toHaveBeenCalled();
+    expect(await check({ cacheFile, fetchImpl, now: () => UPDATE_CHECK_INTERVAL_MS })).toEqual(update("3.0.0"));
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
 
+    fs.writeFileSync(cacheFile, JSON.stringify({ latestVersion: "2.0.0", lastChecked: 10 * UPDATE_CHECK_INTERVAL_MS }));
+    expect(await check({ cacheFile, fetchImpl, now: () => UPDATE_CHECK_INTERVAL_MS })).toEqual(update("3.0.0"));
+    expect(fetchImpl).toHaveBeenCalledTimes(2); // a stamp from the future (clock set back) does not block the check
+  });
+
+  it("records a failed attempt, so a broken registry is asked once per interval, keeping the last known version", async () => {
+    const cacheFile = tempFile("cli-update.json");
+    fs.writeFileSync(cacheFile, JSON.stringify({ latestVersion: "2.0.0", lastChecked: 0 }));
+    const fetchImpl = offline();
+    const t = UPDATE_CHECK_INTERVAL_MS * 5;
+    expect(await check({ cacheFile, fetchImpl, now: () => t })).toBeNull();
+    expect(JSON.parse(fs.readFileSync(cacheFile, "utf-8"))).toEqual({ latestVersion: "2.0.0", lastChecked: t });
+    expect(await check({ cacheFile, fetchImpl, now: () => t + 1 })).toEqual(update("2.0.0"));
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+
+    const fresh = tempFile("none.json");
+    expect(await check({ cacheFile: fresh, fetchImpl, now: () => t })).toBeNull();
+    expect(JSON.parse(fs.readFileSync(fresh, "utf-8"))).toEqual({ lastChecked: t });
+    expect(await check({ cacheFile: fresh, fetchImpl, now: () => t + 1 })).toBeNull();
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+  });
+
+  it("ignores a corrupt or unwritable cache and never throws", async () => {
+    const cacheFile = tempFile("cli-update.json");
     fs.writeFileSync(cacheFile, "{corrupt");
-    expect(await checkForNpmUpdate("3.0.0", { packageName: "p", cacheFile, fetchImpl })).toBeNull();
+    expect(await check({ cacheFile, fetchImpl: registry("3.0.0") })).toEqual(update("3.0.0"));
+    fs.writeFileSync(cacheFile, "null");
+    expect(await check({ cacheFile, fetchImpl: registry("3.0.0") }, "3.0.0")).toBeNull();
 
-    const failing = registry("1.0.0", 500);
-    expect(await checkForNpmUpdate("1.0.0", { packageName: "p", cacheFile: tempFile("none.json"), fetchImpl: failing })).toBeNull();
+    const unwritable = path.join(tempFile("missing-dir"), "cli-update.json");
+    expect(await check({ cacheFile: unwritable, fetchImpl: registry("2.0.0") })).toEqual(update("2.0.0"));
+    expect(await check({ cacheFile: tempFile("x.json"), fetchImpl: registry("1.0.0", 500) })).toBeNull();
+  });
+
+  it("does nothing in a non-interactive run (default: stderr is not a terminal)", async () => {
+    const cacheFile = tempFile("cli-update.json");
+    const fetchImpl = registry("2.0.0");
+    expect(await check({ cacheFile, fetchImpl, interactive: false })).toBeNull();
+    const isTTY = process.stderr.isTTY;
+    process.stderr.isTTY = false as true;
+    try {
+      expect(await check({ cacheFile, fetchImpl, interactive: undefined })).toBeNull();
+    } finally {
+      process.stderr.isTTY = isTTY;
+    }
+    expect(fetchImpl).not.toHaveBeenCalled();
+    expect(fs.existsSync(cacheFile)).toBe(false);
   });
 
   it("prints the update command alone and detects npx", () => {

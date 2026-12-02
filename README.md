@@ -24,7 +24,7 @@ contract. Each engine CLI is a thin adapter on top of it, so all of them behave 
 ✅ **Editor sessions** — reuse a running editor or start one headless; close only the ones it started<br>
 ✅ **Server download** — fetches the MCP server and checks its SHA-256 before running it<br>
 ✅ **CLI contract** — shared exit codes, `--format text|json|ndjson`, one JSON result envelope<br>
-✅ **Update check** — looks for a newer CLI version on npm, cached for a day<br>
+✅ **Update check** — looks for a newer CLI version on npm at most once an hour, only in a terminal<br>
 ✅ **RQL routing** — splits RQL text into statements and picks `rql-query` or `rql-mutate`<br>
 ✅ **`EngineAdapter`** — the only place where the engines (Unity, Unreal, Godot, BRUTAL) differ
 
