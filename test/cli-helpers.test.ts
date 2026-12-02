@@ -121,6 +121,10 @@ describe("npm update check", () => {
     expect(fetchImpl).not.toHaveBeenCalled();
     expect(await check({ cacheFile, fetchImpl, now: () => UPDATE_CHECK_INTERVAL_MS })).toEqual(update("3.0.0"));
     expect(fetchImpl).toHaveBeenCalledTimes(1);
+
+    fs.writeFileSync(cacheFile, JSON.stringify({ latestVersion: "2.0.0", lastChecked: 10 * UPDATE_CHECK_INTERVAL_MS }));
+    expect(await check({ cacheFile, fetchImpl, now: () => UPDATE_CHECK_INTERVAL_MS })).toEqual(update("3.0.0"));
+    expect(fetchImpl).toHaveBeenCalledTimes(2); // a stamp from the future (clock set back) does not block the check
   });
 
   it("records a failed attempt, so a broken registry is asked once per interval, keeping the last known version", async () => {

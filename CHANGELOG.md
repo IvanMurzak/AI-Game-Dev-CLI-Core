@@ -9,13 +9,17 @@ MINOR component is the breaking-capable one (caret consumers on `^0.3.0` do not 
 
 ## Unreleased
 
-### Changed — npm update check: at most once per hour, interactive runs only (DEV-362)
+### Changed — npm update check: at most once per hour, interactive runs only (patch, DEV-362)
+
+Default behaviour: consumers get it without opting in.
 
 - `checkForNpmUpdate` asks the registry at most once per hour (the cached version was trusted for
-  24 h) and records the attempt before the request, failed ones included: a registry that hangs or refuses used to cost every command up to the 3 s fetch timeout,
-  now it costs one command per hour. The cache keeps the last known version across failures.
-- It does nothing (no file, no network) when stderr is not a terminal, so agent and piped runs such as
-  `run-tool` pay no update check; `interactive` overrides the detection.
+  24 h) and records the attempt before the request, failed ones included: a registry that hangs or
+  refuses used to cost every command up to the 3 s fetch timeout, now it costs one command per hour.
+  The cache keeps the last known version across failures; a timestamp in the future (clock set back)
+  counts as stale.
+- It does nothing (no file, no network) when stderr is not a terminal, so agent and piped runs such
+  as `run-tool` pay no update check; `interactive` overrides the detection.
 
 ## 0.13.0 — 2026-11-27
 

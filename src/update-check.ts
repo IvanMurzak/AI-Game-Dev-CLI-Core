@@ -77,7 +77,7 @@ export async function checkForNpmUpdate(
   try {
     const cache = readUpdateCache(options.cacheFile);
     let latest = cache?.latestVersion;
-    if (!cache || now - cache.lastChecked >= UPDATE_CHECK_INTERVAL_MS) {
+    if (!cache || cache.lastChecked > now || now - cache.lastChecked >= UPDATE_CHECK_INTERVAL_MS) {
       writeUpdateCache(options.cacheFile, { latestVersion: latest, lastChecked: now });
       latest = await fetchLatestNpmVersion(options.packageName, options);
       writeUpdateCache(options.cacheFile, { latestVersion: latest, lastChecked: now });
