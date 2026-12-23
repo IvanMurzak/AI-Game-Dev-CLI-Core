@@ -34,7 +34,9 @@ Node >= 22.14.0. The real-process concurrency suite is opt-in (`X2_CONCURRENCY=1
 - Credential refresh goes ONLY through `MachineCredentialProvider` (`src/credential-provider.ts`).
 - Golden vectors are the byte-for-byte parity gate with the C# `McpPlugin`: never edit them here to
   make a test pass; change the C# source of truth and re-vendor.
-- Record user-visible changes under `## Unreleased` in `CHANGELOG.md`.
+- Record user-visible changes under `## Unreleased` in `CHANGELOG.md`. A release turns them into
+  `## X.Y.Z — YYYY-MM-DD` (merge that heading right after publishing): the first such heading is what the
+  `software` release train reads as the published version.
 
 ## Releases
 
