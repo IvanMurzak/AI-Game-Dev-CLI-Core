@@ -9,6 +9,8 @@ MINOR component is the breaking-capable one (caret consumers on `^0.3.0` do not 
 
 ## Unreleased
 
+## 0.13.1 — 2026-12-15
+
 ### Changed — npm update check: at most once per hour, interactive runs only (patch, DEV-362)
 
 Default behaviour: consumers get it without opting in.
