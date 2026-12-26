@@ -221,10 +221,41 @@ export class PowerShellHostUnavailableError extends Error {
   }
 }
 
+/**
+ * Why the at-rest codec could not run, as a closed value that is safe for telemetry and UI (never
+ * PowerShell's text or a path):
+ *  - `no_host` — no PowerShell host could be started ({@link PowerShellHostUnavailableError});
+ *  - `timeout` — PowerShell started and did not answer in time;
+ *  - `refused` — a security policy said no: Constrained Language Mode, or Windows would not start the host;
+ *  - `other` — anything else (PowerShell or DPAPI reported another error, or answered nothing).
+ */
+export type CredentialCodecFailure = "no_host" | "timeout" | "refused" | "other";
+
+/**
+ * What PowerShell reports for a call its language mode forbids. Windows PowerShell prints an error id,
+ * which is never localized (`Add-Type`: `CannotDefineNewType`); PowerShell 7 prints only its message.
+ */
+const LANGUAGE_MODE_ERROR = /CannotDefineNewType|In(?:Constrained|Restricted|No)Language|in this\s+language\s+mode/;
+
+/** Classify what a codec call threw. The raw error is only read here, never quoted. */
+export function credentialCodecFailure(err: unknown): CredentialCodecFailure {
+  if (err instanceof PowerShellHostUnavailableError) return "no_host";
+  const { code, killed, stderr } = (err ?? {}) as { code?: unknown; killed?: unknown; stderr?: unknown };
+  // `execFileSync` reports its timeout as ETIMEDOUT, `execFile` only as a child it killed.
+  if (code === "ETIMEDOUT" || killed === true) return "timeout";
+  // libuv has no name for "blocked by policy" / "blocked by antivirus": those spawns fail as UNKNOWN.
+  if (code === "EPERM" || code === "UNKNOWN") return "refused";
+  return typeof stderr === "string" && LANGUAGE_MODE_ERROR.test(stderr) ? "refused" : "other";
+}
+
 export class MachineCredentialStoreUnwritableError extends Error {
+  /** Why the codec could not run, classified from `cause`. */
+  readonly codecFailure: CredentialCodecFailure;
+
   constructor(reason: string, cause?: unknown) {
     super(`machine credential store unwritable: ${reason}`, cause === undefined ? undefined : { cause });
     this.name = "MachineCredentialStoreUnwritableError";
+    this.codecFailure = credentialCodecFailure(cause);
   }
 }
 
@@ -423,13 +454,32 @@ export class MachineCredentialStore {
   /**
    * Pay a cold at-rest-codec start BEFORE a write that will run under the credential lock (the
    * Windows DPAPI PowerShell host — see {@link DPAPI_TIMEOUTS_MS}). Asynchronous, never throws, and
-   * a no-op for any other codec or once the codec has run in this process. Login-commit paths call
-   * it before taking the lock; nothing else needs to.
+   * a no-op for any other codec or while the codec answers in this process. Best
+   * effort, for `derivePluginFamily`; a login commit uses {@link prepareCodec}.
    */
   async warmUpCodec(): Promise<void> {
     if (this._codec === dpapiCredentialCodec) {
-      await warmUpDpapi();
+      await warmUpDpapi(dpapiTimeoutsMs.warmUp);
     }
+  }
+
+  /**
+   * {@link warmUpCodec} for a login commit: throws {@link MachineCredentialStoreUnwritableError} when
+   * the codec cannot run, so the commit fails here — asynchronously, with no lock held and nothing
+   * asked or revoked — instead of blocking the event loop and the credential lock on a PowerShell
+   * that does not answer. A no-op for any other codec or while the codec answers in this process.
+   * `signal` ends the wait. The codec has not run then, so it throws as well: a caller that aborts
+   * checks its own signal before it reads the error as a storage failure.
+   */
+  async prepareCodec(signal?: AbortSignal): Promise<void> {
+    if (this._codec !== dpapiCredentialCodec) return;
+    let failure = await warmUpDpapi(dpapiTimeoutsMs.warmUp, signal);
+    // One more, short try: a first start that overran its budget may have paged the host in, and any
+    // other error may be a passing one. A missing or a forbidden host stays so.
+    if (failure && !["no_host", "refused"].includes(credentialCodecFailure(failure)) && !signal?.aborted) {
+      failure = await warmUpDpapi(dpapiTimeoutsMs.call, signal);
+    }
+    if (failure !== undefined) throw new MachineCredentialStoreUnwritableError(CODEC_ENCRYPT_FAILURE_REASON, failure);
   }
 
   /**
@@ -721,8 +771,9 @@ export function isHostStartFailure(err: unknown): boolean {
 }
 
 /**
- * Time budgets (ms) for the DPAPI PowerShell codec: every synchronous round trip, and the one
- * ASYNCHRONOUS warm-up a login commit runs before it takes the credential lock.
+ * Time budgets (ms) for the DPAPI PowerShell codec: every synchronous round trip, and the
+ * ASYNCHRONOUS warm-up a login commit runs before it takes the credential lock (tried once more, within
+ * the `call` budget, when that may help: `prepareCodec`).
  *
  * Why a warm-up (GlitchTip desktop #1260): a warm round trip costs 165–365 ms, but a COLD Windows
  * PowerShell 5.1 start — first launch after boot, an old laptop on a spinning disk, Defender
@@ -750,8 +801,8 @@ export function setDpapiTimeoutsForTests(timeoutsMs: typeof DPAPI_TIMEOUTS_MS | 
 }
 
 /**
- * True once a DPAPI round trip has succeeded in this process: the host and its assemblies are then
- * paged in, and a warm-up would only cost a spawn.
+ * True while the last DPAPI round trips of this process were answered in time: the host and its assemblies
+ * are then paged in, and a warm-up would only cost a spawn. A synchronous call that times out clears it.
  */
 let dpapiWarm = false;
 
@@ -786,29 +837,46 @@ function orderedHosts(resolution: PowerShellHostResolution): string[] {
 }
 
 /**
- * Pay a cold PowerShell start ASYNCHRONOUSLY (a throwaway `Protect` of one byte, generous budget),
+ * Pay a cold PowerShell start ASYNCHRONOUSLY (a throwaway `Protect` of one byte within `timeoutMs`),
  * so the synchronous codec calls that follow — inside the credential lock — run warm. Never throws
- * and never blocks the event loop; a no-op once a round trip has succeeded in this process. On
- * failure nothing is lost: the real call then fails exactly as it would have without the warm-up.
+ * and never blocks the event loop; a no-op while the codec answers in this process. Returns
+ * what went wrong, `undefined` when the codec works.
  */
-async function warmUpDpapi(): Promise<void> {
-  if (dpapiWarm) return;
+async function warmUpDpapi(timeoutMs: number, signal?: AbortSignal): Promise<Error | undefined> {
+  if (dpapiWarm) return undefined;
   const { args, env } = dpapiInvocation("Protect", Buffer.from([0]));
   const resolution = resolvePowerShellHosts();
-  for (const host of orderedHosts(resolution)) {
-    const err = await new Promise<Error | null>((resolve) => {
-      execFile(host, args, { env, timeout: dpapiTimeoutsMs.warmUp, windowsHide: true }, (error) =>
-        resolve(error),
-      );
+  const hosts = orderedHosts(resolution);
+  for (const host of hosts) {
+    const err = await new Promise<Error | undefined>((resolve) => {
+      // Node throws some spawn errors (EPERM, UNKNOWN: a policy or an antivirus) instead of reporting them.
+      try {
+        execFile(host, args, { env, timeout: timeoutMs, windowsHide: true, signal }, (error, stdout, stderr) =>
+          resolve(error ? Object.assign(error, { stderr }) : stdout.trim() === "" ? noDpapiOutput() : undefined),
+        );
+      } catch (error) {
+        resolve(error as Error);
+      }
     });
     if (err && isHostStartFailure(err)) continue;
     if (!err) {
       resolution.spawnable = host;
       dpapiWarm = true;
     }
-    return;
+    return err;
   }
+  return hostUnavailable(hosts);
 }
+
+/** `Protect` never yields nothing: written, an empty blob would read back as "no stored sign-in". */
+const noDpapiOutput = (): Error => new Error("PowerShell exited without returning the protected document");
+
+const hostUnavailable = (tried: readonly string[]): PowerShellHostUnavailableError =>
+  new PowerShellHostUnavailableError(
+    `no PowerShell host could be started for the DPAPI codec (tried: ${tried.join(", ")}). ` +
+      "Add %SystemRoot%\\System32\\WindowsPowerShell\\v1.0 to PATH, or set " +
+      `${DPAPI_POWERSHELL_HOST_ENV} to the absolute path of powershell.exe (or pwsh.exe).`,
+  );
 
 /**
  * Run a Windows DPAPI Protect/Unprotect round trip through PowerShell's
@@ -834,7 +902,6 @@ function dpapiTransform(action: "Protect" | "Unprotect", input: Buffer): Buffer 
   const resolution = resolvePowerShellHosts();
   const attempts = orderedHosts(resolution);
 
-  const unstartable: string[] = [];
   for (const host of attempts) {
     let stdout: string;
     try {
@@ -849,7 +916,6 @@ function dpapiTransform(action: "Protect" | "Unprotect", input: Buffer): Buffer 
       });
     } catch (err) {
       if (isHostStartFailure(err)) {
-        unstartable.push(host);
         if (resolution.spawnable === host) {
           resolution.spawnable = undefined;
         }
@@ -857,16 +923,15 @@ function dpapiTransform(action: "Protect" | "Unprotect", input: Buffer): Buffer 
       }
       // The host STARTED — this is a real DPAPI/CLM/timeout failure, not a wrong-host failure.
       resolution.spawnable = host;
+      // It stopped answering in time: the next login commit waits for it asynchronously again.
+      if (credentialCodecFailure(err) === "timeout") dpapiWarm = false;
       throw err;
     }
     resolution.spawnable = host;
+    if (action === "Protect" && stdout.trim() === "") throw noDpapiOutput();
     dpapiWarm = true;
     return Buffer.from(stdout.trim(), "base64");
   }
 
-  throw new PowerShellHostUnavailableError(
-    `no PowerShell host could be started for the DPAPI codec (tried: ${unstartable.join(", ")}). ` +
-      "Add %SystemRoot%\\System32\\WindowsPowerShell\\v1.0 to PATH, or set " +
-      `${DPAPI_POWERSHELL_HOST_ENV} to the absolute path of powershell.exe (or pwsh.exe).`,
-  );
+  throw hostUnavailable(attempts);
 }

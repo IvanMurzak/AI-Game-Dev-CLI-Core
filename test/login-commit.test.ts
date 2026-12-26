@@ -21,6 +21,7 @@ import {
   revokeTokenBestEffort,
   runAccountSwitchGuard,
   signOutMachineWide,
+  type CommitAgentLoginOptions,
   type MachineCredentials,
   type TokenExchangeClient,
   type TokenExchangeRequest,
@@ -315,6 +316,34 @@ describe("commitAgentLogin — the D6/F7 account-switch guard", () => {
     expect(stored.families?.plugin?.accessToken).toBe("plug-a");
     expect(JSON.stringify(stored)).not.toContain("b-agent");
     expect(JSON.stringify(stored)).not.toContain("b-plug");
+  });
+
+  const SWITCHES = {
+    commitAgentLogin: (options: Pick<CommitAgentLoginOptions, "store" | "revokeToken">) =>
+      commitAgentLogin({ ...options, exchangeClient: scriptedExchange(EXCHANGE_OK), clientId: "c", credentials: AGENT_CREDS, confirmAccountSwitch: () => true }),
+    commitToolsOnlyLogin: (options: Pick<CommitAgentLoginOptions, "store" | "revokeToken">) =>
+      commitToolsOnlyLogin({ ...options, clientId: "c", credentials: AGENT_CREDS, confirmAccountSwitch: () => true }),
+  };
+  it.each(Object.entries(SWITCHES))("%s: the old account's families are revoked only once the new sign-in is on disk", async (_name, commit) => {
+    const store = freshStore(STORED_B);
+    const onDisk: Array<string | undefined> = [];
+    const revokeToken = vi.fn(() => { onDisk.push(store.read()?.subject); return true; });
+    const write = vi.spyOn(store, "write").mockImplementationOnce(() => { throw new Error("rename EPERM"); });
+    await expect(commit({ store, revokeToken })).rejects.toThrow("rename EPERM");
+    expect(revokeToken).not.toHaveBeenCalled();
+    expect(store.read()?.subject).toBe("usr_B");
+    write.mockRestore();
+    expect((await commit({ store, revokeToken })).status).toBe("committed");
+    expect(onDisk).toEqual(["usr_A", "usr_A"]);
+  });
+
+  it("runAccountSwitchGuard without revokeReplacedAfterWrite still revokes itself (surfaces with their own commit)", async () => {
+    const options = { store: freshStore(STORED_B), clientId: "c", credentials: AGENT_CREDS, confirmAccountSwitch: () => true };
+    const revokeToken = vi.fn(() => true);
+    await runAccountSwitchGuard({ ...options, revokeToken, revokeReplacedAfterWrite: true });
+    expect(revokeToken).not.toHaveBeenCalled();
+    await runAccountSwitchGuard({ ...options, revokeToken });
+    expect(revokeToken).toHaveBeenCalledTimes(2);
   });
 });
 

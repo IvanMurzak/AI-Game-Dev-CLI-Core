@@ -4,8 +4,13 @@ import * as path from "node:path";
 import { MachineCredentialLock } from "./credential-lock.js";
 import type { EngineAdapter } from "./engine-adapter.js";
 import {
+  SWITCH_UNREADABLE_WARNING,
+  abortedByHold,
   commitFamilyUnderHold,
+  revokeReplacedFamilies,
   runAccountSwitchGuard,
+  type AccountSwitchGuardOptions,
+  type StoreUnreadableUnderHold,
   type RevokeTokenFn,
 } from "./login-commit.js";
 import type { MachineCredentialStore, MachineTokenFamily } from "./machine-credentials.js";
@@ -276,7 +281,7 @@ export type RunEnrollResult =
    */
   | { status: "switch-declined"; storedSubject: string; newSubject: string }
   /** The store's subject changed between the guard evaluation and the write hold (B2b); retry. */
-  | { status: "aborted"; reason: "guard-premise-changed" };
+  | ({ status: "aborted"; reason: "guard-premise-changed" } & StoreUnreadableUnderHold);
 
 /**
  * Execute the full enrollment side effect: redeem → persist the plugin credential to the SHARED machine
@@ -297,8 +302,8 @@ export type RunEnrollResult =
  * (subject B beside A's agent family). The persist routes through the SAME guard primitive as
  * every other login surface: mismatch ⇒ confirm-required; decline (or no confirm callback —
  * fail closed) ⇒ revoke the just-redeemed family best-effort and abort with NOTHING written
- * (no store write, no project marker, no pin upsert); confirm ⇒ revoke A's families and
- * REPLACE the store (single-account, D6). Pre-a6 servers return no `sub` — nothing to compare,
+ * (no store write, no project marker, no pin upsert); confirm ⇒ REPLACE the
+ * store (single-account, D6), then revoke A's families. Pre-a6 servers return no `sub` — nothing to compare,
  * today's merge behavior is kept (F7.3).
  */
 export async function runEnroll(opts: RunEnrollOptions): Promise<RunEnrollResult> {
@@ -314,9 +319,10 @@ export async function runEnroll(opts: RunEnrollOptions): Promise<RunEnrollResult
 
   // B1: the same D6/F7 guard every login surface runs, BEFORE any write. The revocation id is
   // the redeemed family's own client id when the server names one, else the adapter's (F6.2).
-  const guard = await runAccountSwitchGuard({
+  const switchOptions: AccountSwitchGuardOptions = {
     store: opts.store,
     clientId: credential.clientId ?? opts.adapter.clientId,
+    revokeReplacedAfterWrite: true,
     credentials: {
       accessToken: credential.accessToken,
       ...(credential.refreshToken !== undefined ? { refreshToken: credential.refreshToken } : {}),
@@ -328,7 +334,8 @@ export async function runEnroll(opts: RunEnrollOptions): Promise<RunEnrollResult
     revokeToken: opts.revokeToken,
     fetchImpl: opts.fetchImpl,
     onWarning: opts.onWarning,
-  });
+  };
+  const guard = await runAccountSwitchGuard(switchOptions);
   if (guard.kind === "declined") {
     return {
       status: "switch-declined",
@@ -356,10 +363,13 @@ export async function runEnroll(opts: RunEnrollOptions): Promise<RunEnrollResult
   });
   if (!hold.committed) {
     opts.onWarning?.(
-      "Enrollment aborted: the machine's stored account changed while the enrollment was being confirmed; retry to re-evaluate.",
+      hold.storeUnreadable !== undefined
+        ? SWITCH_UNREADABLE_WARNING
+        : "Enrollment aborted: the machine's stored account changed while the enrollment was being confirmed; retry to re-evaluate.",
     );
-    return { status: "aborted", reason: "guard-premise-changed" };
+    return abortedByHold(hold);
   }
+  await revokeReplacedFamilies(hold, switchOptions);
 
   const markerPath = writeProjectMarker(opts.projectPath, { serverTarget });
 

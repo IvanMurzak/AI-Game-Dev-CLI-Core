@@ -92,6 +92,7 @@ export type {
   MachineTokenFamily,
   MachineCredentialStoreState,
   CredentialCodec,
+  CredentialCodecFailure,
 } from "./machine-credentials.js";
 
 // ── cross-process credential-store lock (unified-machine-auth 04 §2; C# twin = b2) ────────────
@@ -282,6 +283,7 @@ export {
   evaluateAccountSwitch,
   runAccountSwitchGuard,
   commitFamilyUnderHold,
+  revokeReplacedFamilies,
   revokeTokenBestEffort,
   revocationUrl,
   OAUTH_REVOCATION_PATH,
@@ -301,6 +303,7 @@ export type {
   AccountSwitchGuardOutcome,
   FamilyCommitParams,
   FamilyCommitOutcome,
+  StoreUnreadableUnderHold,
   RevokeTokenFn,
   RevokeTokenOptions,
 } from "./login-commit.js";

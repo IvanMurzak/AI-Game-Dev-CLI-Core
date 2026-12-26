@@ -9,6 +9,40 @@ MINOR component is the breaking-capable one (caret consumers on `^0.3.0` do not 
 
 ## Unreleased
 
+### Added — why the Windows credential codec could not run (minor, DEV-1031)
+
+- `MachineCredentialStoreUnwritableError.codecFailure` (`CredentialCodecFailure`): `no_host`, `timeout`,
+  `refused` (Constrained Language Mode, or Windows would not start PowerShell) or `other`. A closed value,
+  safe to report and to word a message from; the raw error stays on `cause`.
+- `MachineCredentialStore.prepareCodec(signal?)`: `warmUpCodec` that throws when the codec cannot run.
+- `storeUnreadable` (a `CredentialCodecFailure`) on an `aborted`/`guard-premise-changed` result of
+  `commitAgentLogin`, `commitToolsOnlyLogin`, `runEnroll` and `commitFamilyUnderHold`: the user confirmed the
+  account switch, but the store could not be read under the lock. No other account was found, nothing was
+  written or revoked, and the same commit can be tried again.
+- `revokeReplacedAfterWrite` of `runAccountSwitchGuard`, `replaced` of `commitFamilyUnderHold` and
+  `revokeReplacedFamilies`: for a surface that builds its own commit from these parts (see the fix below).
+
+### Fixed — a confirmed account switch signs the old account out only once the new sign-in is saved (DEV-1031)
+
+- `commitAgentLogin`, `commitToolsOnlyLogin` and `runEnroll` revoked the old account's tokens before the write:
+  when that failed, the machine kept a saved sign-in the server refused. Now they are revoked right after the
+  first successful write. `runAccountSwitchGuard` called without the new option behaves as before.
+- A PowerShell that stops answering after it had worked: the credential lock is held for one 20 s call instead
+  of up to three (a read that timed out is no longer followed by a write), and the next login commit waits for
+  PowerShell asynchronously, without the lock.
+
+### Changed — a login commit fails before the credential lock when PowerShell cannot encrypt (DEV-1031)
+
+- `commitAgentLogin` and `commitToolsOnlyLogin` throw the same `MachineCredentialStoreUnwritableError` as
+  before, but, when the codec has not run in this process yet or its last call timed out, from an asynchronous
+  check without the lock: a PowerShell that never answers no longer blocks the event loop and the lock (up to
+  40 s), and no account-switch question is asked for a sign-in that cannot be saved. An aborted `signal` of
+  `commitAgentLogin` ends that check. PowerShell can still fail after it: the write then throws as before.
+- A PowerShell that a policy or an antivirus blocks (`EPERM`, `UNKNOWN`) is that same error too; a login
+  commit used to throw Node's own spawn error.
+- A PowerShell that exits without output fails the write; it used to leave an empty credential file.
+- How the file is protected is unchanged (DPAPI, CurrentUser, no entropy, no fallback).
+
 ## 0.13.1 — 2026-12-15
 
 ### Changed — npm update check: at most once per hour, interactive runs only (patch, DEV-362)
