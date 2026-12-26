@@ -232,10 +232,10 @@ export class PowerShellHostUnavailableError extends Error {
 export type CredentialCodecFailure = "no_host" | "timeout" | "refused" | "other";
 
 /**
- * PowerShell's error ids for a call its language mode forbids. An id is never localized, unlike the
- * message around it (`Add-Type` under Constrained Language Mode reports `CannotDefineNewType`).
+ * What PowerShell reports for a call its language mode forbids. Windows PowerShell prints an error id,
+ * which is never localized (`Add-Type`: `CannotDefineNewType`); PowerShell 7 prints only its message.
  */
-const LANGUAGE_MODE_ERROR_ID = /CannotDefineNewType|In(?:Constrained|Restricted|No)Language/;
+const LANGUAGE_MODE_ERROR = /CannotDefineNewType|In(?:Constrained|Restricted|No)Language|in this\s+language\s+mode/;
 
 /** Classify what a codec call threw. The raw error is only read here, never quoted. */
 export function credentialCodecFailure(err: unknown): CredentialCodecFailure {
@@ -245,7 +245,7 @@ export function credentialCodecFailure(err: unknown): CredentialCodecFailure {
   if (code === "ETIMEDOUT" || killed === true) return "timeout";
   // libuv has no name for "blocked by policy" / "blocked by antivirus": those spawns fail as UNKNOWN.
   if (code === "EPERM" || code === "UNKNOWN") return "refused";
-  return typeof stderr === "string" && LANGUAGE_MODE_ERROR_ID.test(stderr) ? "refused" : "other";
+  return typeof stderr === "string" && LANGUAGE_MODE_ERROR.test(stderr) ? "refused" : "other";
 }
 
 export class MachineCredentialStoreUnwritableError extends Error {
@@ -468,13 +468,15 @@ export class MachineCredentialStore {
    * the codec cannot run, so the commit fails here — asynchronously, with no lock held and nothing
    * asked or revoked — instead of blocking the event loop and the credential lock on a PowerShell
    * that does not answer. A no-op for any other codec or once the codec has run in this process.
-   * `signal` ends the wait (the codec has not run then, so it throws as well).
+   * `signal` ends the wait. The codec has not run then, so it throws as well: a caller that aborts
+   * checks its own signal before it reads the error as a storage failure.
    */
   async prepareCodec(signal?: AbortSignal): Promise<void> {
     if (this._codec !== dpapiCredentialCodec) return;
     let failure = await warmUpDpapi(dpapiTimeoutsMs.warmUp, signal);
-    // A first start that overran its budget may have paged the host in: one more, short try.
-    if (credentialCodecFailure(failure) === "timeout" && !signal?.aborted) {
+    // One more, short try: a first start that overran its budget may have paged the host in, and any
+    // other error may be a passing one. A missing or a forbidden host stays so.
+    if (failure && !["no_host", "refused"].includes(credentialCodecFailure(failure)) && !signal?.aborted) {
       failure = await warmUpDpapi(dpapiTimeoutsMs.call, signal);
     }
     if (failure !== undefined) throw new MachineCredentialStoreUnwritableError(CODEC_ENCRYPT_FAILURE_REASON, failure);
@@ -771,7 +773,7 @@ export function isHostStartFailure(err: unknown): boolean {
 /**
  * Time budgets (ms) for the DPAPI PowerShell codec: every synchronous round trip, and the
  * ASYNCHRONOUS warm-up a login commit runs before it takes the credential lock (tried once more, within
- * the `call` budget, when it timed out: `prepareCodec`).
+ * the `call` budget, when that may help: `prepareCodec`).
  *
  * Why a warm-up (GlitchTip desktop #1260): a warm round trip costs 165–365 ms, but a COLD Windows
  * PowerShell 5.1 start — first launch after boot, an old laptop on a spinning disk, Defender
@@ -847,9 +849,14 @@ async function warmUpDpapi(timeoutMs: number, signal?: AbortSignal): Promise<Err
   const hosts = orderedHosts(resolution);
   for (const host of hosts) {
     const err = await new Promise<Error | undefined>((resolve) => {
-      execFile(host, args, { env, timeout: timeoutMs, windowsHide: true, signal }, (error, stdout, stderr) =>
-        resolve(error ? Object.assign(error, { stderr }) : stdout.trim() === "" ? noDpapiOutput() : undefined),
-      );
+      // Node throws some spawn errors (EPERM, UNKNOWN: a policy or an antivirus) instead of reporting them.
+      try {
+        execFile(host, args, { env, timeout: timeoutMs, windowsHide: true, signal }, (error, stdout, stderr) =>
+          resolve(error ? Object.assign(error, { stderr }) : stdout.trim() === "" ? noDpapiOutput() : undefined),
+        );
+      } catch (error) {
+        resolve(error as Error);
+      }
     });
     if (err && isHostStartFailure(err)) continue;
     if (!err) {

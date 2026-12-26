@@ -84,6 +84,8 @@ describe("credentialCodecFailure", () => {
     expect(credentialCodecFailure({ code: "EPERM" })).toBe("refused");
     expect(credentialCodecFailure({ code: "UNKNOWN" })).toBe("refused"); // blocked by policy or antivirus
     expect(credentialCodecFailure({ stderr: "MethodInvocationNotSupportedInConstrainedLanguage" })).toBe("refused");
+    // PowerShell 7's whole output under Constrained Language Mode (captured live): no error id.
+    expect(credentialCodecFailure({ code: 1, stderr: "Add-Type: Cannot add type. Definition of new types is not supported in this language mode." })).toBe("refused");
     expect(credentialCodecFailure({ code: 1, stderr: "" })).toBe("other");
     expect(credentialCodecFailure(undefined)).toBe("other");
     expect(new MachineCredentialStoreUnwritableError("reason").codecFailure).toBe("other");
@@ -137,6 +139,25 @@ describe.skipIf(process.platform === "win32")("a codec that cannot run", { timeo
     expect(revokeToken).not.toHaveBeenCalled();
     expect((await failureOf(() => commitToolsOnlyLogin({ store, lock, clientId: "c", credentials }))).codecFailure).toBe("timeout");
     expect(withLock).not.toHaveBeenCalled();
+  });
+
+  it("a spawn error that Node throws instead of reporting is this error too", async () => {
+    useHost("other");
+    const store = new MachineCredentialStore(freshDir(), dpapiCredentialCodec);
+    // A file open for writing cannot be executed (ETXTBSY), which Node throws like Windows' EPERM and UNKNOWN.
+    const open = fs.openSync(process.env[DPAPI_POWERSHELL_HOST_ENV]!, "r+");
+    try {
+      const error = await failureOf(() => commitAgentLogin({ store, exchangeClient: exchangeDown, clientId: "c", credentials }));
+      expect(error.codecFailure).toBe("other");
+      await store.warmUpCodec(); // never throws
+    } finally { fs.closeSync(open); }
+  });
+
+  it("a passing error of the first start does not lose the login", async () => {
+    const host = path.join(hostDir, "flaky-powershell.sh");
+    fs.writeFileSync(host, `#!/bin/sh\nif [ ! -e "${hostDir}/ran" ]; then touch "${hostDir}/ran"; exit 1; fi\necho AAAA\n`, { mode: 0o755 });
+    process.env[DPAPI_POWERSHELL_HOST_ENV] = host;
+    await new MachineCredentialStore(freshDir(), dpapiCredentialCodec).prepareCodec();
   });
 
   it("an aborted commit stops waiting for the host at once, without a second try", async () => {

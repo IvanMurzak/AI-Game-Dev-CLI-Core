@@ -19,9 +19,12 @@ MINOR component is the breaking-capable one (caret consumers on `^0.3.0` do not 
 ### Changed — a login commit fails before the credential lock when PowerShell cannot encrypt (DEV-1031)
 
 - `commitAgentLogin` and `commitToolsOnlyLogin` throw the same `MachineCredentialStoreUnwritableError` as
-  before, but from an asynchronous check without the lock: a PowerShell that never answers no longer blocks
-  the event loop and the lock (up to 40 s), and no account-switch question is asked, or old sign-in revoked,
-  for a sign-in that cannot be saved. An aborted `signal` ends that check.
+  before, but, when the codec has not run in this process yet, from an asynchronous check without the lock:
+  a PowerShell that never answers no longer blocks the event loop and the lock (up to 40 s), and no
+  account-switch question is asked, or old sign-in revoked, for a sign-in that cannot be saved. An aborted
+  `signal` of `commitAgentLogin` ends that check.
+- A PowerShell that a policy or an antivirus blocks (`EPERM`, `UNKNOWN`) is that same error too; a login
+  commit used to throw Node's own spawn error.
 - A PowerShell that exits without output fails the write; it used to leave an empty credential file.
 - How the file is protected is unchanged (DPAPI, CurrentUser, no entropy, no fallback).
 
