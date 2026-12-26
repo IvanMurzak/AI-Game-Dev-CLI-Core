@@ -141,6 +141,78 @@ describe.skipIf(process.platform === "win32")("a codec that cannot run", { timeo
     expect(withLock).not.toHaveBeenCalled();
   });
 
+  /** A host that works (identity) while the mode is `work`; a number N: it answers N more calls, then hangs. */
+  const useSwitchableHost = (): ((mode: "work" | "hang" | number) => void) => {
+    const host = path.join(hostDir, "switchable-powershell.sh"), mode = path.join(hostDir, "mode");
+    fs.writeFileSync(host, `#!/bin/sh
+echo run >> "${hostDir}/calls"
+left=$(cat "${mode}")
+if [ "$left" != work ]; then
+  if [ "$left" -le 0 ]; then sleep 30 >/dev/null 2>&1; exit 1; fi
+  echo $((left - 1)) > "${mode}"
+fi
+printf "%s" "$AIGD_DPAPI_IN"
+`, { mode: 0o755 });
+    process.env[DPAPI_POWERSHELL_HOST_ENV] = host;
+    return (next) => {
+      fs.writeFileSync(mode, next === "hang" ? "0" : String(next));
+      fs.writeFileSync(path.join(hostDir, "calls"), "");
+    };
+  };
+  const STORED_B = { version: 2, subject: "usr_B", families: { agent: { accessToken: "b-a", refreshToken: "b-r", clientId: "b-client" } } };
+
+  it("a host that hangs after it worked: one blocking call, never under the lock, then an asynchronous wait", async () => {
+    const mode = useSwitchableHost();
+    mode("work");
+    const store = new MachineCredentialStore(freshDir(), dpapiCredentialCodec);
+    store.write(STORED_B); // the codec is warm now
+    mode("hang");
+    const lock = new MachineCredentialLock(store.baseDirectory);
+    const withLock = vi.spyOn(lock, "withLock");
+    const commit = () => commitAgentLogin({ store, lock, exchangeClient: exchangeDown, clientId: "c", credentials, confirmAccountSwitch: () => true, revokeToken: () => true });
+    expect((await failureOf(commit)).codecFailure).toBe("timeout");
+    expect(calls()).toBe(3); // the guard's read, then the asynchronous check's two tries
+    // The next try starts with that check: nothing blocks the event loop.
+    let longest = 0, last = performance.now();
+    const timer = setInterval(() => { longest = Math.max(longest, performance.now() - last); last = performance.now(); }, 20);
+    try { expect((await failureOf(commit)).codecFailure).toBe("timeout"); } finally { clearInterval(timer); }
+    expect(longest).toBeLessThan(500); // a synchronous call that times out takes 700
+    expect(withLock).not.toHaveBeenCalled();
+    mode("work");
+    expect((await commit()).status).toBe("partial");
+    expect(store.read()?.subject).toBe("usr_A");
+  });
+
+  it("a host that hangs under the lock: a confirmed switch says the store was unreadable, and nobody is revoked", async () => {
+    const mode = useSwitchableHost();
+    mode("work");
+    const store = new MachineCredentialStore(freshDir(), dpapiCredentialCodec);
+    store.write(STORED_B);
+    mode(1); // the guard's read works, the read under the lock does not
+    const revokeToken = vi.fn(() => true);
+    const commit = () => commitAgentLogin({ store, exchangeClient: exchangeDown, clientId: "c", credentials, confirmAccountSwitch: () => true, revokeToken });
+    expect(await commit()).toEqual({ status: "aborted", reason: "guard-premise-changed", storeUnreadable: "timeout" });
+    expect(calls()).toBe(2);
+    expect(revokeToken).not.toHaveBeenCalled();
+    mode("work");
+    expect(store.read()?.families?.agent?.refreshToken).toBe("b-r");
+    expect((await commit()).status).toBe("partial");
+    expect(revokeToken.mock.calls).toEqual([["b-r", "b-client", "refresh_token"]]);
+  });
+
+  it("a plain login whose read under the lock times out writes nothing and gives the lock up after that one call", async () => {
+    const mode = useSwitchableHost();
+    mode("work");
+    const store = new MachineCredentialStore(freshDir(), dpapiCredentialCodec);
+    store.write({ ...STORED_B, subject: "usr_A" });
+    mode(1);
+    const error = await failureOf(() => commitAgentLogin({ store, exchangeClient: exchangeDown, clientId: "c", credentials }));
+    expect(error.codecFailure).toBe("timeout");
+    expect(calls()).toBe(2);
+    mode("work");
+    expect(store.read()?.families?.agent?.refreshToken).toBe("b-r");
+  });
+
   it("a spawn error that Node throws instead of reporting is this error too", async () => {
     useHost("other");
     const store = new MachineCredentialStore(freshDir(), dpapiCredentialCodec);

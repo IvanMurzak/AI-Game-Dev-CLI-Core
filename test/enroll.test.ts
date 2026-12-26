@@ -265,6 +265,7 @@ describe("enroll — runEnroll side effects (v2 pin + MED-2 serverTarget)", () =
     const projectDir = path.join(tmp, "project");
     fs.mkdirSync(projectDir, { recursive: true });
     const revoked: Array<{ token: string; clientId: string }> = [];
+    const onDisk: Array<string | undefined> = [];
 
     const res = await runEnroll({
       code: "CODE",
@@ -281,6 +282,7 @@ describe("enroll — runEnroll side effects (v2 pin + MED-2 serverTarget)", () =
       }),
       confirmAccountSwitch: async () => true,
       revokeToken: (token, clientId) => {
+        onDisk.push(store.read()?.subject);
         revoked.push({ token, clientId });
         return true;
       },
@@ -289,6 +291,8 @@ describe("enroll — runEnroll side effects (v2 pin + MED-2 serverTarget)", () =
     expect(res).toMatchObject({ status: "enrolled" });
     // Old account's families were revoked best-effort with their stored client id …
     expect(revoked).toEqual([{ token: "a-agent-r", clientId: "app-dcr" }]);
+    // … only once usr_B's credential was on disk: a failed write must leave usr_A's working …
+    expect(onDisk).toEqual(["usr_B"]);
     // … and the store was REPLACED: only usr_B's plugin family remains (D6 single-account).
     const stored = store.read()!;
     expect(stored.subject).toBe("usr_B");

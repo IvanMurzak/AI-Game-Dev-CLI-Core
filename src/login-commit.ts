@@ -2,9 +2,12 @@ import { CredentialLockBusyError, MachineCredentialLock } from "./credential-loc
 import {
   MachineCredentialStoreUnreadableError,
   MachineCredentialStoreUnwritableError,
+  CODEC_ENCRYPT_FAILURE_REASON,
   applyV1CompatMirror,
+  credentialCodecFailure,
   documentSchemaVersion,
   effectiveFamilies,
+  type CredentialCodecFailure,
   type MachineCredentials,
   type MachineCredentialStore,
   type MachineTokenFamily,
@@ -27,8 +30,9 @@ import type { TokenExchangeClient } from "./token-exchange.js";
  *  - **The account-switch guard (D6/F7):** before ANY write, the new mint's `subject` is compared
  *    with the store's. A mismatch requires explicit confirmation; **decline revokes the
  *    just-minted family (best effort, RFC 7009) and aborts with the store untouched** — no orphan
- *    device row. Confirm revokes the old account's families (best effort) and REPLACES the store
- *    (single-account store, D6). Missing subjects (pre-O5 servers) compare as "proceed" — F7.3.
+ *    device row. Confirm REPLACES the store (single-account store, D6), then revokes the old
+ *    account's families (best effort): never before the new sign-in is on disk. Missing subjects
+ *    (pre-O5 servers) compare as "proceed" — F7.3.
  *  - **Tools-only mode (O10/F10, `--tools-only`):** {@link commitToolsOnlyLogin} commits a
  *    `scope=mcp:plugin` mint as a plugin family ONLY — the store then holds no agent family, so
  *    App pickup is impossible by design and the runner appears as its own revocable device group.
@@ -148,6 +152,15 @@ export interface AccountSwitchGuardOptions {
   confirmAccountSwitch?:
     | ((info: { storedSubject: string; newSubject: string }) => boolean | Promise<boolean>)
     | undefined;
+  /**
+   * True: on a confirmed switch the guard leaves the old account's families alone, and the caller revokes
+   * those of {@link FamilyCommitOutcome} `replaced` once its write succeeded (as every commit in this package
+   * does). Absent: the guard revokes them itself, BEFORE the caller's write; a write that then fails leaves a
+   * saved sign-in the server no longer accepts.
+   */
+  revokeReplacedAfterWrite?: boolean | undefined;
+  /** Ends the wait for a codec that stopped answering (`prepareCodec`). */
+  signal?: AbortSignal | undefined;
   revokeToken?: RevokeTokenFn | undefined;
   fetchImpl?: typeof fetch | undefined;
   onWarning?: ((message: string) => void) | undefined;
@@ -169,14 +182,21 @@ function nonEmptySubject(value: unknown): string | undefined {
 
 /**
  * Run the D6/F7 guard including the decline path (revoke just-minted, abort, store untouched)
- * and — on a CONFIRMED switch — the best-effort revocation of the old account's families.
- * Shared by every login surface commit path (agent login, tools-only login, enroll).
+ * and — on a CONFIRMED switch, unless `revokeReplacedAfterWrite` — the best-effort revocation of the
+ * old account's families. Shared by every login surface commit path (agent login, tools-only login, enroll).
+ *
+ * A read that timed out is repeated once the codec answers again; until then nothing is judged, and a codec
+ * that stays silent throws {@link MachineCredentialStoreUnwritableError} here, without the lock.
  */
 export async function runAccountSwitchGuard(
   options: AccountSwitchGuardOptions,
 ): Promise<AccountSwitchGuardOutcome> {
   const { store, credentials } = options;
-  const state = safeReadState(store);
+  let state = safeReadState(store);
+  if (readTimedOut(state)) {
+    await store.prepareCodec(options.signal);
+    state = safeReadState(store);
+  }
   const stored = state?.status === "ok" ? state.credentials : null;
   const premiseSubject = nonEmptySubject(stored?.subject);
   const decision = evaluateAccountSwitch(stored, credentials.subject, options.fallbackStoredSubject);
@@ -207,17 +227,35 @@ export async function runAccountSwitchGuard(
   if (premiseSubject === undefined) {
     return { kind: "proceed", confirmedSwitch: false, premiseSubject };
   }
-  // F7.2 confirm: revoke the OLD account's families (best effort) before the store is replaced.
-  if (stored) {
-    for (const [, family] of Object.entries(effectiveFamilies(stored))) {
-      const token = family?.refreshToken;
-      if (!token) continue;
-      const familyClientId =
-        typeof family.clientId === "string" && family.clientId ? family.clientId : options.clientId;
-      await tryRevoke(revoke, token, familyClientId, "refresh_token", options.onWarning);
-    }
-  }
+  // F7.2 confirm: a caller that did not take the revocation over gets it here, as before.
+  if (stored && options.revokeReplacedAfterWrite !== true) await revokeFamilies(stored, options);
   return { kind: "proceed", confirmedSwitch: true, premiseSubject };
+}
+
+/** Revoke every family of `document` (the old account's, on a confirmed switch), best effort. */
+async function revokeFamilies(
+  document: MachineCredentials,
+  options: Pick<AccountSwitchGuardOptions, "clientId" | "credentials" | "revokeToken" | "fetchImpl" | "onWarning">,
+): Promise<void> {
+  const revoke = resolveRevoker(options);
+  for (const family of Object.values(effectiveFamilies(document))) {
+    const token = family?.refreshToken;
+    if (!token) continue;
+    const familyClientId = typeof family.clientId === "string" && family.clientId ? family.clientId : options.clientId;
+    await tryRevoke(revoke, token, familyClientId, "refresh_token", options.onWarning);
+  }
+}
+
+/**
+ * After a successful {@link commitFamilyUnderHold}: revoke what a confirmed switch replaced (best effort). Only
+ * now, with the new sign-in on disk: a process that dies in between leaves an old token valid until it expires,
+ * never a saved sign-in the server refuses.
+ */
+export async function revokeReplacedFamilies(
+  outcome: Extract<FamilyCommitOutcome, { committed: true }>,
+  options: Pick<AccountSwitchGuardOptions, "clientId" | "credentials" | "revokeToken" | "fetchImpl" | "onWarning">,
+): Promise<void> {
+  if (outcome.replaced) await revokeFamilies(outcome.replaced, options);
 }
 
 function resolveRevoker(options: {
@@ -292,13 +330,19 @@ function writeFreshDocument(
   return applyV1CompatMirror({ ...document, version: documentSchemaVersion(document) });
 }
 
-function safeReadState(store: MachineCredentialStore): ReturnType<MachineCredentialStore["readState"]> | null {
+type StoreRead = ReturnType<MachineCredentialStore["readState"]> | null;
+
+function safeReadState(store: MachineCredentialStore): StoreRead {
   try {
     return store.readState();
   } catch {
     return null;
   }
 }
+
+/** The codec did not answer in time: nothing is known about the document, not even that it is damaged. */
+const readTimedOut = (state: StoreRead): state is Extract<StoreRead, { status: "unreadable" }> =>
+  state?.status === "unreadable" && credentialCodecFailure(state.cause) === "timeout";
 
 /**
  * Why a commit path aborted without writing (review fix B2):
@@ -330,10 +374,20 @@ export interface FamilyCommitParams {
   guard: { confirmedSwitch: boolean; premiseSubject: string | undefined };
 }
 
-/** Outcome of {@link commitFamilyUnderHold}: written, or the guard premise no longer held. */
+/**
+ * Set on a `guard-premise-changed` abort of a CONFIRMED switch when the store does not name another account: it
+ * could not be read under the lock, so the confirmed premise could not be checked. The value says why. Nothing
+ * was written or revoked (the new mint included); the same commit can be tried again without asking again.
+ */
+export interface StoreUnreadableUnderHold {
+  storeUnreadable?: CredentialCodecFailure;
+}
+
+/** Outcome of {@link commitFamilyUnderHold}: written, or the guard premise no longer held (or could not be checked). */
 export type FamilyCommitOutcome =
-  | { committed: true; document: MachineCredentials }
-  | { committed: false; reason: "guard-premise-changed" };
+  /** `replaced`: the old account's document a confirmed switch replaced, for its best-effort revocation. */
+  | { committed: true; document: MachineCredentials; replaced?: MachineCredentials }
+  | ({ committed: false; reason: "guard-premise-changed" } & StoreUnreadableUnderHold);
 
 /**
  * Write one family under ONE lock hold, RE-VERIFYING the account-switch guard's premise inside
@@ -341,11 +395,14 @@ export type FamilyCommitOutcome =
  * and a confirm dialog may have waited unbounded):
  *
  *  - confirmed switch: the store's subject must still equal the premise the user confirmed
- *    replacing; anything else (a concurrent login as a third account, a sign-out, an unreadable
- *    store) aborts — the confirmation described a state that no longer exists.
+ *    replacing; anything else (a concurrent login as a third account, a sign-out) aborts — the
+ *    confirmation described a state that no longer exists. A store that cannot be read right now
+ *    aborts too, told apart by {@link StoreUnreadableUnderHold}.
  *  - plain path: the guard is re-evaluated against the CURRENT store; a mismatch that appeared
  *    since the lock-free read aborts (the confirm dialog cannot run under the lock). The
- *    explicit-login `replaceUnreadable` semantic is preserved (04 §1).
+ *    explicit-login `replaceUnreadable` semantic is preserved (04 §1), except for a read that timed
+ *    out: that store is not damaged, and two more calls to a codec that does not answer would hold the
+ *    lock up to `LOCK_STALE_MS`. It throws {@link MachineCredentialStoreUnwritableError}, as the write would.
  *
  * On `committed: false` the caller returns `guard-premise-changed` and the surface re-runs its
  * commit — the guard then re-evaluates against the new store state.
@@ -355,6 +412,9 @@ export async function commitFamilyUnderHold(params: FamilyCommitParams): Promise
     const state = safeReadState(params.store);
     const stored = state?.status === "ok" ? state.credentials : null;
     if (params.guard.confirmedSwitch) {
+      if (state === null || state.status === "unreadable") {
+        return { committed: false, reason: "guard-premise-changed", storeUnreadable: credentialCodecFailure(state?.cause) };
+      }
       // The user confirmed replacing EXACTLY `premiseSubject`; replace only that store.
       if (nonEmptySubject(stored?.subject) !== params.guard.premiseSubject) {
         return { committed: false, reason: "guard-premise-changed" };
@@ -368,7 +428,11 @@ export async function commitFamilyUnderHold(params: FamilyCommitParams): Promise
           params.serverTarget,
           params.subject,
         ),
+        ...(stored ? { replaced: stored } : {}),
       };
+    }
+    if (readTimedOut(state)) {
+      throw new MachineCredentialStoreUnwritableError(CODEC_ENCRYPT_FAILURE_REASON, state.cause);
     }
     // Plain path: a mismatch appearing since the lock-free evaluation voids the premise.
     if (evaluateAccountSwitch(stored, params.subject).kind !== "proceed") {
@@ -426,12 +490,12 @@ export type CommitAgentLoginResult =
   /** D6/F7 decline: the just-minted family was revoked (best effort); the store is untouched. */
   | { status: "switch-declined"; storedSubject: string; newSubject: string }
   /** Review fix B2: a concurrent store change voided the commit — see {@link CommitAbortReason}. */
-  | { status: "aborted"; reason: CommitAbortReason; detail?: string };
+  | ({ status: "aborted"; reason: CommitAbortReason; detail?: string } & StoreUnreadableUnderHold);
 
 /**
  * Commit an agent-plane login (03 F1.3–F1.4 / F2.2): D6 guard → agent family under the FIRST
  * lock hold → RFC 8693 exchange (lock released) → plugin family + v1 mirror under the SECOND
- * hold. On a confirmed account switch the store is REPLACED (old families revoked best-effort);
+ * hold. On a confirmed account switch the store is REPLACED, then the old families are revoked (best effort);
  * otherwise the agent family is merged in, `replaceUnreadable` — an explicit login owns the
  * store (04 §1).
  */
@@ -444,11 +508,11 @@ export async function commitAgentLogin(
   }
   // GlitchTip #1260: pay a cold DPAPI PowerShell start now — async and lock-free — so the guard's
   // read and the writes under the lock run warm within their 20 s budget. A codec that cannot run
-  // ends the commit here, before the switch question revokes anything (DESKTOP-2595).
+  // ends the commit here, before the switch question is asked (DESKTOP-2595).
   await store.prepareCodec(options.signal);
   const lock = options.lock ?? new MachineCredentialLock(store.baseDirectory);
 
-  const guard = await runAccountSwitchGuard({ ...options, revokeToken: options.revokeToken });
+  const guard = await runAccountSwitchGuard({ ...options, revokeReplacedAfterWrite: true });
   if (guard.kind === "declined") {
     return {
       status: "switch-declined",
@@ -475,10 +539,13 @@ export async function commitAgentLogin(
   });
   if (!hold1.committed) {
     options.onWarning?.(
-      "Login commit aborted: the machine's stored account changed while the sign-in was being confirmed; retry to re-evaluate.",
+      hold1.storeUnreadable !== undefined
+        ? SWITCH_UNREADABLE_WARNING
+        : "Login commit aborted: the machine's stored account changed while the sign-in was being confirmed; retry to re-evaluate.",
     );
-    return { status: "aborted", reason: "guard-premise-changed" };
+    return abortedByHold(hold1);
   }
+  await revokeReplacedFamilies(hold1, options);
 
   // Exchange + SECOND hold (F1.4) — deliberately outside the first hold.
   const derived = await derivePluginFamily({
@@ -511,6 +578,16 @@ export async function commitAgentLogin(
   );
   return { status: "partial", document: hold1.document, exchangeFailure: derived.reason };
 }
+
+export const SWITCH_UNREADABLE_WARNING =
+  "The machine credential store could not be read to finish the confirmed account switch; nothing was changed. Try again.";
+
+/** The commit result of a first hold that wrote nothing. */
+export const abortedByHold = (hold: Extract<FamilyCommitOutcome, { committed: false }>) => ({
+  status: "aborted" as const,
+  reason: hold.reason,
+  ...(hold.storeUnreadable !== undefined ? { storeUnreadable: hold.storeUnreadable } : {}),
+});
 
 export interface DerivePluginFamilyOptions {
   store: MachineCredentialStore;
@@ -758,7 +835,7 @@ export type CommitToolsOnlyLoginResult =
   | { status: "committed"; document: MachineCredentials }
   | { status: "switch-declined"; storedSubject: string; newSubject: string }
   /** Review fix B2b: the guard's premise changed before the write hold; nothing was written. */
-  | { status: "aborted"; reason: "guard-premise-changed" };
+  | ({ status: "aborted"; reason: "guard-premise-changed" } & StoreUnreadableUnderHold);
 
 /**
  * Commit a `--tools-only` (O10) mint: ONE lock hold writing the plugin family only (F10 — the
@@ -776,7 +853,7 @@ export async function commitToolsOnlyLogin(
   await store.prepareCodec();
   const lock = options.lock ?? new MachineCredentialLock(store.baseDirectory);
 
-  const guard = await runAccountSwitchGuard(options);
+  const guard = await runAccountSwitchGuard({ ...options, revokeReplacedAfterWrite: true });
   if (guard.kind === "declined") {
     return {
       status: "switch-declined",
@@ -796,10 +873,13 @@ export async function commitToolsOnlyLogin(
   });
   if (!hold.committed) {
     options.onWarning?.(
-      "Tools-only login aborted: the machine's stored account changed while the sign-in was being confirmed; retry to re-evaluate.",
+      hold.storeUnreadable !== undefined
+        ? SWITCH_UNREADABLE_WARNING
+        : "Tools-only login aborted: the machine's stored account changed while the sign-in was being confirmed; retry to re-evaluate.",
     );
-    return { status: "aborted", reason: "guard-premise-changed" };
+    return abortedByHold(hold);
   }
+  await revokeReplacedFamilies(hold, options);
   return { status: "committed", document: hold.document };
 }
 

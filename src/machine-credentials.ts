@@ -454,7 +454,7 @@ export class MachineCredentialStore {
   /**
    * Pay a cold at-rest-codec start BEFORE a write that will run under the credential lock (the
    * Windows DPAPI PowerShell host — see {@link DPAPI_TIMEOUTS_MS}). Asynchronous, never throws, and
-   * a no-op for any other codec or once the codec has run in this process. Best
+   * a no-op for any other codec or while the codec answers in this process. Best
    * effort, for `derivePluginFamily`; a login commit uses {@link prepareCodec}.
    */
   async warmUpCodec(): Promise<void> {
@@ -467,7 +467,7 @@ export class MachineCredentialStore {
    * {@link warmUpCodec} for a login commit: throws {@link MachineCredentialStoreUnwritableError} when
    * the codec cannot run, so the commit fails here — asynchronously, with no lock held and nothing
    * asked or revoked — instead of blocking the event loop and the credential lock on a PowerShell
-   * that does not answer. A no-op for any other codec or once the codec has run in this process.
+   * that does not answer. A no-op for any other codec or while the codec answers in this process.
    * `signal` ends the wait. The codec has not run then, so it throws as well: a caller that aborts
    * checks its own signal before it reads the error as a storage failure.
    */
@@ -801,8 +801,8 @@ export function setDpapiTimeoutsForTests(timeoutsMs: typeof DPAPI_TIMEOUTS_MS | 
 }
 
 /**
- * True once a DPAPI round trip has succeeded in this process: the host and its assemblies are then
- * paged in, and a warm-up would only cost a spawn.
+ * True while the last DPAPI round trips of this process were answered in time: the host and its assemblies
+ * are then paged in, and a warm-up would only cost a spawn. A synchronous call that times out clears it.
  */
 let dpapiWarm = false;
 
@@ -839,7 +839,7 @@ function orderedHosts(resolution: PowerShellHostResolution): string[] {
 /**
  * Pay a cold PowerShell start ASYNCHRONOUSLY (a throwaway `Protect` of one byte within `timeoutMs`),
  * so the synchronous codec calls that follow — inside the credential lock — run warm. Never throws
- * and never blocks the event loop; a no-op once a round trip has succeeded in this process. Returns
+ * and never blocks the event loop; a no-op while the codec answers in this process. Returns
  * what went wrong, `undefined` when the codec works.
  */
 async function warmUpDpapi(timeoutMs: number, signal?: AbortSignal): Promise<Error | undefined> {
@@ -923,6 +923,8 @@ function dpapiTransform(action: "Protect" | "Unprotect", input: Buffer): Buffer 
       }
       // The host STARTED — this is a real DPAPI/CLM/timeout failure, not a wrong-host failure.
       resolution.spawnable = host;
+      // It stopped answering in time: the next login commit waits for it asynchronously again.
+      if (credentialCodecFailure(err) === "timeout") dpapiWarm = false;
       throw err;
     }
     resolution.spawnable = host;
