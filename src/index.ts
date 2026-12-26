@@ -68,7 +68,6 @@ export {
   MachineCredentialStoreUnreadableError,
   MachineCredentialStoreUnwritableError,
   CODEC_ENCRYPT_FAILURE_REASON,
-  credentialCodecFailure,
   STORED_SIGN_IN_UNREADABLE_REASON,
   STORED_SIGN_IN_READ_TIMEOUT_REASON,
   DPAPI_POWERSHELL_HOST_ENV,

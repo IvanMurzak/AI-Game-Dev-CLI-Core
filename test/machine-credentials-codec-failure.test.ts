@@ -12,14 +12,13 @@ import {
   MachineCredentialStoreUnwritableError,
   commitAgentLogin,
   commitToolsOnlyLogin,
-  credentialCodecFailure,
   dpapiCredentialCodec,
   resetPowerShellHostCache,
   type CredentialCodecFailure,
   type TokenExchangeClient,
 } from "../src/index.js";
 // Internal test hook — deliberately not part of the package's public API.
-import { setDpapiTimeoutsForTests } from "../src/machine-credentials.js";
+import { credentialCodecFailure, setDpapiTimeoutsForTests } from "../src/machine-credentials.js";
 
 /**
  * DESKTOP-2595: an approved Windows sign-in failed because the credential document could not be

@@ -454,8 +454,8 @@ export class MachineCredentialStore {
   /**
    * Pay a cold at-rest-codec start BEFORE a write that will run under the credential lock (the
    * Windows DPAPI PowerShell host — see {@link DPAPI_TIMEOUTS_MS}). Asynchronous, never throws, and
-   * a no-op for any other codec or once the codec has run in this process. Login-commit paths call
-   * it before taking the lock; nothing else needs to.
+   * a no-op for any other codec or once the codec has run in this process. Best
+   * effort, for `derivePluginFamily`; a login commit uses {@link prepareCodec}.
    */
   async warmUpCodec(): Promise<void> {
     if (this._codec === dpapiCredentialCodec) {
@@ -769,8 +769,9 @@ export function isHostStartFailure(err: unknown): boolean {
 }
 
 /**
- * Time budgets (ms) for the DPAPI PowerShell codec: every synchronous round trip, and the one
- * ASYNCHRONOUS warm-up a login commit runs before it takes the credential lock.
+ * Time budgets (ms) for the DPAPI PowerShell codec: every synchronous round trip, and the
+ * ASYNCHRONOUS warm-up a login commit runs before it takes the credential lock (tried once more, within
+ * the `call` budget, when it timed out: `prepareCodec`).
  *
  * Why a warm-up (GlitchTip desktop #1260): a warm round trip costs 165–365 ms, but a COLD Windows
  * PowerShell 5.1 start — first launch after boot, an old laptop on a spinning disk, Defender
@@ -894,7 +895,6 @@ function dpapiTransform(action: "Protect" | "Unprotect", input: Buffer): Buffer 
   const resolution = resolvePowerShellHosts();
   const attempts = orderedHosts(resolution);
 
-  const unstartable: string[] = [];
   for (const host of attempts) {
     let stdout: string;
     try {
@@ -909,7 +909,6 @@ function dpapiTransform(action: "Protect" | "Unprotect", input: Buffer): Buffer 
       });
     } catch (err) {
       if (isHostStartFailure(err)) {
-        unstartable.push(host);
         if (resolution.spawnable === host) {
           resolution.spawnable = undefined;
         }
@@ -925,5 +924,5 @@ function dpapiTransform(action: "Protect" | "Unprotect", input: Buffer): Buffer 
     return Buffer.from(stdout.trim(), "base64");
   }
 
-  throw hostUnavailable(unstartable);
+  throw hostUnavailable(attempts);
 }

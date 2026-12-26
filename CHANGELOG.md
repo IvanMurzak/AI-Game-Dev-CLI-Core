@@ -13,8 +13,7 @@ MINOR component is the breaking-capable one (caret consumers on `^0.3.0` do not 
 
 - `MachineCredentialStoreUnwritableError.codecFailure` (`CredentialCodecFailure`): `no_host`, `timeout`,
   `refused` (Constrained Language Mode, or Windows would not start PowerShell) or `other`. A closed value,
-  safe to report and to word a message from; the raw error stays on `cause`. `credentialCodecFailure(err)`
-  classifies any codec error.
+  safe to report and to word a message from; the raw error stays on `cause`.
 - `MachineCredentialStore.prepareCodec(signal?)`: `warmUpCodec` that throws when the codec cannot run.
 
 ### Changed — a login commit fails before the credential lock when PowerShell cannot encrypt (DEV-1031)

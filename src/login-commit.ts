@@ -772,9 +772,7 @@ export async function commitToolsOnlyLogin(
   if (!credentials.accessToken) {
     throw new Error("plugin credentials carry no access token");
   }
-  // GlitchTip #1260: pay a cold DPAPI PowerShell start now — async and lock-free — so the guard's
-  // read and the writes under the lock run warm within their 20 s budget. A codec that cannot run
-  // ends the commit here, before the switch question revokes anything (DESKTOP-2595).
+  // As in `commitAgentLogin`: warm the codec, or fail, before the guard and the lock.
   await store.prepareCodec();
   const lock = options.lock ?? new MachineCredentialLock(store.baseDirectory);
 
