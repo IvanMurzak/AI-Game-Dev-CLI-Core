@@ -68,6 +68,7 @@ export {
   MachineCredentialStoreUnreadableError,
   MachineCredentialStoreUnwritableError,
   CODEC_ENCRYPT_FAILURE_REASON,
+  credentialCodecFailure,
   STORED_SIGN_IN_UNREADABLE_REASON,
   STORED_SIGN_IN_READ_TIMEOUT_REASON,
   DPAPI_POWERSHELL_HOST_ENV,
@@ -92,6 +93,7 @@ export type {
   MachineTokenFamily,
   MachineCredentialStoreState,
   CredentialCodec,
+  CredentialCodecFailure,
 } from "./machine-credentials.js";
 
 // ── cross-process credential-store lock (unified-machine-auth 04 §2; C# twin = b2) ────────────

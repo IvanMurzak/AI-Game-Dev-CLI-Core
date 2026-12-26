@@ -9,6 +9,23 @@ MINOR component is the breaking-capable one (caret consumers on `^0.3.0` do not 
 
 ## Unreleased
 
+### Added — why the Windows credential codec could not run (minor, DEV-1031)
+
+- `MachineCredentialStoreUnwritableError.codecFailure` (`CredentialCodecFailure`): `no_host`, `timeout`,
+  `refused` (Constrained Language Mode, or Windows would not start PowerShell) or `other`. A closed value,
+  safe to report and to word a message from; the raw error stays on `cause`. `credentialCodecFailure(err)`
+  classifies any codec error.
+- `MachineCredentialStore.prepareCodec(signal?)`: `warmUpCodec` that throws when the codec cannot run.
+
+### Changed — a login commit fails before the credential lock when PowerShell cannot encrypt (DEV-1031)
+
+- `commitAgentLogin` and `commitToolsOnlyLogin` throw the same `MachineCredentialStoreUnwritableError` as
+  before, but from an asynchronous check without the lock: a PowerShell that never answers no longer blocks
+  the event loop and the lock (up to 40 s), and no account-switch question is asked, or old sign-in revoked,
+  for a sign-in that cannot be saved. An aborted `signal` ends that check.
+- A PowerShell that exits without output fails the write; it used to leave an empty credential file.
+- How the file is protected is unchanged (DPAPI, CurrentUser, no entropy, no fallback).
+
 ## 0.13.1 — 2026-12-15
 
 ### Changed — npm update check: at most once per hour, interactive runs only (patch, DEV-362)
