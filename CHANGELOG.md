@@ -9,6 +9,13 @@ MINOR component is the breaking-capable one (caret consumers on `^0.3.0` do not 
 
 ## Unreleased
 
+### Changed — an answer that `fetch` stopped waiting for is a `timeout` (minor, DEV-1074)
+
+- `networkFailureReason` returns the new `NetworkFailureReason` value `timeout` for `UND_ERR_HEADERS_TIMEOUT` and
+  `UND_ERR_BODY_TIMEOUT` (Node's `fetch`: 300 s without headers, or without a new part of the body); it returned
+  `undefined`. `classifyToolFailure` maps it to `TIMEOUT` (exit 14): the operation may still be running. A
+  `Record<NetworkFailureReason, …>` in a consumer needs the new key.
+
 ### Added — why the Windows credential codec could not run (minor, DEV-1031)
 
 - `MachineCredentialStoreUnwritableError.codecFailure` (`CredentialCodecFailure`): `no_host`, `timeout`,
