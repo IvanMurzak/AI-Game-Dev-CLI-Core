@@ -15,6 +15,8 @@ MINOR component is the breaking-capable one (caret consumers on `^0.3.0` do not 
   `UND_ERR_BODY_TIMEOUT` (Node's `fetch`: 300 s without headers, or without a new part of the body); it returned
   `undefined`. `classifyToolFailure` maps it to `TIMEOUT` (exit 14): the operation may still be running. A
   `Record<NetworkFailureReason, …>` in a consumer needs the new key.
+- A sign-in whose answer stalls in the body for 300 s now reads "Cannot reach the authorization server: …" instead of
+  "Authentication failed: …", as a dropped connection does.
 
 ### Added — why the Windows credential codec could not run (minor, DEV-1031)
 
