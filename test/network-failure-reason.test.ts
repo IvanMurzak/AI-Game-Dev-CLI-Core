@@ -3,7 +3,7 @@ import type { AddressInfo } from "node:net";
 
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
-import { classifyToolFailure, networkFailureReason } from "../src/index.js";
+import { classifyToolFailure, ExitCode, networkFailureReason } from "../src/index.js";
 
 const coded = (code: string, message = code): Error => Object.assign(new Error(message), { code });
 const fetchFailed = (cause: unknown, message = "fetch failed"): Error => new TypeError(message, { cause });
@@ -24,6 +24,14 @@ describe("networkFailureReason", () => {
     // Node's http client: "socket hang up" carries ECONNRESET; undici mid-body: "terminated" <- "other side closed".
     expect(networkFailureReason(coded("ECONNRESET", "socket hang up"))).toBe("connection-reset");
     expect(networkFailureReason(fetchFailed(coded("UND_ERR_SOCKET", "other side closed"), "terminated"))).toBe("connection-reset");
+  });
+
+  it("calls an answer that fetch stopped waiting for a timeout, exit TIMEOUT", () => {
+    for (const code of ["UND_ERR_HEADERS_TIMEOUT", "UND_ERR_BODY_TIMEOUT"]) {
+      const reason = networkFailureReason(fetchFailed(coded(code)));
+      expect(reason, code).toBe("timeout");
+      expect(classifyToolFailure({ reason: reason! })).toEqual({ exitCode: ExitCode.Timeout, code: "TIMEOUT" });
+    }
   });
 
   it("is undefined for anything that is not a network failure, and never throws", () => {

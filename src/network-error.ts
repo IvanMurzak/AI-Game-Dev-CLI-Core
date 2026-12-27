@@ -122,13 +122,15 @@ export function describeAuthNetworkError(err: unknown): string {
 }
 
 /** Why a request got no answer, by the transport error: what a tool-call failure's `reason` names. */
-export type NetworkFailureReason = "connection-refused" | "connection-reset" | "network-error";
+export type NetworkFailureReason = "connection-refused" | "connection-reset" | "network-error" | "timeout";
 
 /**
  * Node / undici error codes, by what they mean for a call. `connection-reset`: the server took the
  * connection and dropped it before the answer was complete — a reset (`ECONNRESET`, also Node's
  * "socket hang up"), a write to a closed socket (`EPIPE`), undici's "other side closed" and
  * "terminated" mid-body (`UND_ERR_SOCKET`), a closed client or a premature end of the body stream.
+ * `timeout`: the server took the request and `fetch` gave up waiting for the answer (undici: 300 s without
+ * headers, or without a new part of the body). Not a failed connect: the operation may still be running.
  */
 const NETWORK_FAILURE_BY_CODE: Readonly<Record<string, NetworkFailureReason>> = {
   ECONNREFUSED: "connection-refused",
@@ -146,6 +148,8 @@ const NETWORK_FAILURE_BY_CODE: Readonly<Record<string, NetworkFailureReason>> = 
   EHOSTUNREACH: "network-error",
   EHOSTDOWN: "network-error",
   UND_ERR_CONNECT_TIMEOUT: "network-error",
+  UND_ERR_HEADERS_TIMEOUT: "timeout",
+  UND_ERR_BODY_TIMEOUT: "timeout",
 };
 
 /** Any network code of {@link NETWORK_FAILURE_BY_CODE}, or undici's bare `fetch failed`, in rendered error text. */
@@ -156,7 +160,7 @@ const UNREACHABLE_TEXT = new RegExp([...Object.keys(NETWORK_FAILURE_BY_CODE), "f
  * `fetch` puts it: `TypeError: fetch failed` / `terminated` <- `SocketError UND_ERR_SOCKET`) and the
  * attempts of an `AggregateError` (Node's happy-eyeballs connect); `undefined` when none is a known
  * network code (an abort, a programming error). The engine CLIs map it to the shared exit code
- * (`classifyToolFailure`: all three → exit 7 UNREACHABLE). Never throws.
+ * (`classifyToolFailure`: `timeout` → exit 14 TIMEOUT, the others → exit 7 UNREACHABLE). Never throws.
  */
 export function networkFailureReason(err: unknown): NetworkFailureReason | undefined {
   try {
