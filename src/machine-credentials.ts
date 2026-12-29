@@ -403,8 +403,15 @@ interface UnsavedRenewal {
   file: Buffer;
   /** The document that is to replace `file`. */
   credentials: MachineCredentials;
-  /** Per family: the tokens in the file and the ones that replace them. */
-  families: Record<string, { spent: MachineTokenFamily; renewed: MachineTokenFamily }>;
+  /** Per renewed family. */
+  families: Record<string, RenewedFamily>;
+}
+
+interface RenewedFamily {
+  /** The tokens sent since the last save, oldest first: the ones in the file, then renewals never saved. */
+  spent: MachineTokenFamily[];
+  /** What replaces them. */
+  renewed: MachineTokenFamily;
 }
 
 /** By file path, for all stores and providers of this process. */
@@ -415,6 +422,15 @@ const fileOfState = new WeakMap<MachineCredentialStoreState, Buffer>();
 
 const sameTokens = (a: MachineTokenFamily | undefined, b: MachineTokenFamily): boolean =>
   a !== undefined && a.accessToken === b.accessToken && a.refreshToken === b.refreshToken;
+
+/**
+ * True when `family` was renewed by this process: its refresh token was sent, whichever access token stands
+ * next to it. A server that keeps the refresh token leaves only the access token to tell.
+ */
+const isSpent = (family: MachineTokenFamily | undefined, { spent, renewed }: RenewedFamily): boolean =>
+  spent.some((sent) =>
+    sent.refreshToken === renewed.refreshToken ? sameTokens(family, sent) : family?.refreshToken === sent.refreshToken,
+  );
 
 /** `credentials` as a v2 document with the family `name` replaced and the v1 compat mirror applied. */
 function withFamily(credentials: MachineCredentials, name: string, family: MachineTokenFamily): MachineCredentials {
@@ -556,9 +572,9 @@ export class MachineCredentialStore {
   private stateOf(file: Buffer, plaintext: Buffer): MachineCredentialStoreState {
     const state = parseDocument(plaintext);
     if (state.status === "ok" && state.credentials) {
-      for (const [name, { spent, renewed }] of Object.entries(unsavedRenewals.get(this.credentialsPath)?.families ?? {})) {
-        if (sameTokens(effectiveFamilies(state.credentials)[name], spent)) {
-          state.credentials = withFamily(state.credentials, name, renewed);
+      for (const [name, entry] of Object.entries(unsavedRenewals.get(this.credentialsPath)?.families ?? {})) {
+        if (isSpent(effectiveFamilies(state.credentials)[name], entry)) {
+          state.credentials = withFamily(state.credentials, name, entry.renewed);
         }
       }
     }
@@ -590,9 +606,9 @@ export class MachineCredentialStore {
     const replaced = effectiveFamilies(state.credentials)[name];
     if (file === undefined || replaced === undefined) return;
     const families = unsavedRenewals.get(this.credentialsPath)?.families ?? {};
-    // Renewed again before the save: the file still holds the tokens of the first renewal's request.
+    // Renewed again before the save: the file still holds what the first renewal sent.
     const earlier = families[name];
-    const spent = earlier && sameTokens(replaced, earlier.renewed) ? earlier.spent : replaced;
+    const spent = earlier && sameTokens(replaced, earlier.renewed) ? [...earlier.spent, replaced] : [replaced];
     unsavedRenewals.set(this.credentialsPath, {
       file,
       credentials: withFamily(state.credentials, name, family),
@@ -617,12 +633,21 @@ export class MachineCredentialStore {
       const state = await this.readStateAsync({ timeoutMs: timeLeft() });
       if (unsavedRenewals.get(key) !== unsaved) continue; // renewed again meanwhile
       if (state.status === "unreadable") throw unreadableError(state);
-      const credentials = state.status === "ok" ? state.credentials : undefined;
+      if (state.status === "missing") {
+        // Signed out, unless the file is only out of sight (a peer replacing it, a network home): the lock tells.
+        const gone = await lock.withLock(() => {
+          const now = this.readFile();
+          return !Buffer.isBuffer(now) && now.status === "missing" && unsavedRenewals.delete(key);
+        });
+        if (gone) return;
+        continue;
+      }
+      const { credentials } = state;
       const current = credentials ? effectiveFamilies(credentials) : {};
       const file = fileOfState.get(state);
       const wanted = Object.entries(unsaved.families).some(([name, { renewed }]) => sameTokens(current[name], renewed));
       if (!credentials || !file || !wanted) {
-        unsavedRenewals.delete(key); // signed out, or a newer sign-in
+        unsavedRenewals.delete(key); // a newer sign-in
         return;
       }
       const bytes = await this.encryptAsync(serialize(credentials), timeLeft());

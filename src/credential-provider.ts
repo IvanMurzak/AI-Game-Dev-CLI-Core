@@ -219,6 +219,8 @@ export interface CredentialCallOptions {
 const SAVE_RETRY_DELAYS_MS: readonly number[] = [60_000, 5 * 60_000, 15 * 60_000];
 
 interface PendingSave {
+  /** The delays before the tries that are left. */
+  delays: readonly number[];
   running?: Promise<void> | undefined;
   timer?: NodeJS.Timeout;
 }
@@ -234,9 +236,12 @@ function saveRenewal(
 ): Promise<void> {
   const key = store.credentialsPath;
   const pending = pendingSaves.get(key);
-  if (pending?.running) return pending.running; // it takes in a newer renewal too
+  if (pending?.running) {
+    pending.delays = delays; // the try under way takes in the newer renewal, which has all its tries left
+    return pending.running;
+  }
   clearTimeout(pending?.timer);
-  const save: PendingSave = {};
+  const save: PendingSave = { delays };
   pendingSaves.set(key, save);
   save.running = (async () => {
     let failure: unknown;
@@ -247,7 +252,7 @@ function saveRenewal(
       failure = err;
     }
     save.running = undefined;
-    const [delay, ...rest] = delays;
+    const [delay, ...rest] = save.delays;
     if (store.hasUnsavedRenewal && delay !== undefined) {
       save.timer = setTimeout(() => void saveRenewal(store, onWarning, rest), delay).unref();
       return;

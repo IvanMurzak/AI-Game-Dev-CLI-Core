@@ -37,7 +37,7 @@ MINOR component is the breaking-capable one (caret consumers on `^0.3.0` do not 
 
 - When PowerShell hung after the server had renewed the token, the file kept the spent refresh token. The next process, or
   this one a minute later, sent it again, and the server could revoke the whole sign-in. `MachineCredentialProvider` now
-  saves the renewed token again: at once, and after 1, 5 and 15 minutes in a process that stays. PowerShell then runs
+  saves the renewed token again: at once, and in a process that stays three times more (1, then 5, then 15 minutes later). PowerShell then runs
   outside the credential lock, and a newer token, another account or a sign-out in the file is never overwritten.
 - `getAccessToken` and `refresh` wait for the first of these tries, up to 20 s or until `signal`, so a CLI that calls
   `process.exit` after its command has saved it. A process that ends by itself stays up to 60 s for that try (longer only

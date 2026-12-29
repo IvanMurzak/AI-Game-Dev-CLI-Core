@@ -166,6 +166,56 @@ describe("a renewed token that could not be saved (DEV-1243)", () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
+  it("a peer that got the same successor may write it late: a token renewed again since is not sent twice", async () => {
+    const { codec, onDisk, change, server, newProvider } = setup();
+    await newProvider().getAccessToken();
+    const provider = newProvider();
+    await provider.refresh();
+    change((document) => { document.families!.agent = { accessToken: "peer-a1", refreshToken: "r1" }; });
+    expect(await provider.getAccessToken()).toBe("a2");
+    expect(server.sent).toEqual(["r0", "r1"]);
+    codec.down = false;
+    await vi.advanceTimersByTimeAsync(MINUTE);
+    expect(onDisk().families?.agent?.refreshToken).toBe("r2");
+  });
+
+  it("a file that is out of sight for a moment is not a sign-out", async () => {
+    const { codec, file, onDisk, server, newProvider, newStore } = setup();
+    await newProvider().getAccessToken();
+    codec.down = false;
+    fs.renameSync(file, `${file}.away`);
+    const lock = new MachineCredentialLock(path.dirname(file));
+    const withLock = lock.withLock.bind(lock);
+    vi.spyOn(lock, "withLock").mockImplementationOnce((fn) => {
+      fs.renameSync(`${file}.away`, file); // the peer that replaced it has released the lock
+      return withLock(fn);
+    });
+    await newStore().saveRenewal(lock);
+    expect(onDisk().families?.agent?.refreshToken).toBe("r1");
+    expect(server.sent).toEqual(["r0"]);
+  });
+
+  it("a renewal that joins the last try of an earlier one gets its own tries", async () => {
+    const { codec, file, onDisk, newProvider } = setup();
+    await newProvider().getAccessToken();
+    await vi.advanceTimersByTimeAsync(6 * MINUTE + 1000);
+    // The last try waits for the lock another process holds, while the token is renewed again.
+    const held = vi.spyOn(MachineCredentialStore.prototype, "saveRenewal").mockImplementationOnce(
+      () => new Promise((_, reject) => setTimeout(() => reject(new Error("busy")), 10_000)),
+    );
+    await vi.advanceTimersByTimeAsync(15 * MINUTE);
+    expect(held).toHaveBeenCalledTimes(1);
+    const renewed = newProvider().refresh();
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect((await renewed).refreshToken).toBe("r2");
+    held.mockRestore();
+
+    codec.down = false;
+    await vi.advanceTimersByTimeAsync(MINUTE);
+    expect(onDisk().families?.agent?.refreshToken).toBe("r2");
+    expect(fs.existsSync(file)).toBe(true);
+  });
+
   it("a file changed between the encryption and the lock is read again, not overwritten", async () => {
     const { codec, file, onDisk, change, newProvider, newStore } = setup();
     await newProvider().getAccessToken();
@@ -265,17 +315,28 @@ describe.skipIf(process.platform === "win32")("PowerShell hangs while the renewe
     expect(pids()).toHaveLength(4);
   });
 
-  it("the call waits a limited time, or until its signal, and holds no lock meanwhile", async () => {
+  it("the wait for the save ends with the signal, and holds no lock", async () => {
     setDpapiTimeoutsForTests({ call: 1500, warmUp: 5000 });
-    const { provider, lockFile, refreshToken } = setup(3, 4);
-    const started = Date.now();
+    const { dir, lockFile, refreshToken } = setup(3, 4);
     const controller = new AbortController();
-    const call = provider.getAccessToken({ signal: controller.signal });
     let heldWhileSaving: boolean | undefined;
-    setTimeout(() => { heldWhileSaving = fs.existsSync(lockFile); controller.abort(); }, 100); // fires once the synchronous write gave up
-    expect(await call).toBe("a1");
+    let abortedAt = 0;
+    const server = rotatingServer();
+    const refresher: TokenRefresher = {
+      refresh: (request) => {
+        // The synchronous write blocks the event loop next, so this runs once it gave up.
+        setTimeout(() => {
+          heldWhileSaving = fs.existsSync(lockFile);
+          abortedAt = Date.now();
+          controller.abort();
+        });
+        return server.refresh(request);
+      },
+    };
+    const provider = new MachineCredentialProvider(new MachineCredentialStore(dir, dpapiCredentialCodec), refresher);
+    expect(await provider.getAccessToken({ signal: controller.signal })).toBe("a1");
     expect(heldWhileSaving).toBe(false);
-    expect(Date.now() - started).toBeLessThan(4500);
+    expect(Date.now() - abortedAt).toBeLessThan(1000); // the wait alone is 1.5 s
     expect(refreshToken()).toBe("r0");
   });
 
