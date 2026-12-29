@@ -31,6 +31,7 @@ export const ExitCode = {
   Success: 0,
   Error: 1,
   Usage: 2,
+  LegalAcceptanceRequired: 4,
   CommandFailed: 6,
   Unreachable: 7,
   TestsFailed: 8,
@@ -58,6 +59,12 @@ export const EXIT_CODES: readonly ExitCodeInfo[] = [
     name: "Usage",
     description:
       "Usage error: an unknown command, a bad flag or argument, tool arguments the server rejected (USAGE, HTTP 400 and other 4xx), an unknown tool or no project at the path (NOT_FOUND, HTTP 404); nothing ran. Fix the command line, do not retry it unchanged.",
+  },
+  {
+    code: ExitCode.LegalAcceptanceRequired,
+    name: "LegalAcceptanceRequired",
+    description:
+      "The server refuses the account until its owner accepts the new Terms (LEGAL_ACCEPTANCE_REQUIRED, HTTP 451); nothing ran. A person must open the link in the message; a retry or a new sign-in does not help.",
   },
   {
     code: ExitCode.CommandFailed,
@@ -370,6 +377,7 @@ export type ToolFailureCode =
   | "USAGE"
   | "NOT_FOUND"
   | "NOT_AUTHENTICATED"
+  | "LEGAL_ACCEPTANCE_REQUIRED"
   | "TOOL_FAILED"
   | "COMPILATION_FAILED"
   | "UNREACHABLE"
@@ -409,6 +417,7 @@ const EXIT_OF: Readonly<Record<ToolFailureCode, ExitCodeValue>> = {
   USAGE: ExitCode.Usage,
   NOT_FOUND: ExitCode.Usage,
   NOT_AUTHENTICATED: ExitCode.CommandFailed,
+  LEGAL_ACCEPTANCE_REQUIRED: ExitCode.LegalAcceptanceRequired,
   TOOL_FAILED: ExitCode.CommandFailed,
   COMPILATION_FAILED: ExitCode.CommandFailed,
   UNREACHABLE: ExitCode.Unreachable,
@@ -420,7 +429,7 @@ const EXIT_OF: Readonly<Record<ToolFailureCode, ExitCodeValue>> = {
 const toolClass = (code: ToolFailureCode): ToolFailureClass => ({ exitCode: EXIT_OF[code], code });
 
 /**
- * The two cases the HTTP status alone does not tell apart. The server's error kind is not in its answer (only the
+ * The cases the HTTP status alone does not tell apart. The server's error kind is not in every answer (often only the
  * status and `{ "error": "<text>" }`), so these match the text the servers send; a structured code in the error body
  * would replace them.
  *
@@ -434,6 +443,9 @@ const NO_PLUGIN_CONNECTED = /^\s*(no (engine plugin|game engine) is connected|th
 
 /** Arguments the server rejected before the tool ran: McpPlugin answers them as 422 with this prefix. */
 const INVALID_PARAMS = /^\s*\[invalid_params\]/;
+
+/** A 451 whose text has this code: the account must accept the new Terms. The text has the link and ends with the code. */
+const LEGAL_ACCEPTANCE_REQUIRED = /\bLEGAL_ACCEPTANCE_REQUIRED\b/;
 
 /** The server's own error text of a failed call (`{ "error": "..." }`, or a text body), when it sent one. */
 export function serverErrorText(data: unknown): string | undefined {
@@ -452,6 +464,7 @@ export function classifyHttpFailure(httpStatus: number, errorText = ""): ToolFai
 
 function httpFailureCode(status: number, errorText: string): ToolFailureCode {
   if (status === 502 || (status !== 422 && NO_PLUGIN_CONNECTED.test(errorText))) return "UNREACHABLE";
+  if (status === 451 && LEGAL_ACCEPTANCE_REQUIRED.test(errorText)) return "LEGAL_ACCEPTANCE_REQUIRED";
   switch (status) {
     case 401:
     case 403:
@@ -542,6 +555,12 @@ export const TOOL_FAILURE_CODES: readonly ToolFailureCodeInfo[] = [
   },
   { code: "NOT_FOUND", exitCode: EXIT_OF.NOT_FOUND, httpStatus: [404], condition: "No tool by that name, or no project at the path." },
   { code: "NOT_AUTHENTICATED", exitCode: EXIT_OF.NOT_AUTHENTICATED, httpStatus: [401, 403], condition: "No usable credentials, or the server refused them." },
+  {
+    code: "LEGAL_ACCEPTANCE_REQUIRED",
+    exitCode: EXIT_OF.LEGAL_ACCEPTANCE_REQUIRED,
+    httpStatus: [451],
+    condition: "The server refuses the account until its owner accepts the new Terms: a 451 whose error contains LEGAL_ACCEPTANCE_REQUIRED and the link to open.",
+  },
   { code: "TOOL_FAILED", exitCode: EXIT_OF.TOOL_FAILED, httpStatus: [409, 422, 500], condition: "The tool ran and reported an error (status \"error\" in its answer; the server's 409, 422, 500 or any other 5xx not listed here)." },
   { code: "COMPILATION_FAILED", exitCode: EXIT_OF.COMPILATION_FAILED, httpStatus: [], condition: "The project's code did not build, so no editor was started." },
   {
@@ -560,10 +579,12 @@ export const TOOL_FAILURE_CODES: readonly ToolFailureCodeInfo[] = [
   { code: "ERROR", exitCode: EXIT_OF.ERROR, httpStatus: [], condition: "Anything else: the call was aborted, an unexpected error." },
 ];
 
+const CODE_WIDTH = Math.max(...TOOL_FAILURE_CODES.map((row) => row.code.length));
+
 /** One row of {@link TOOL_FAILURE_CODES} as a text line (`commands` in text mode): `NOT_FOUND  exit 2, HTTP 404: ...`. */
 export function toolFailureCodeLine(row: ToolFailureCodeInfo): string {
   const http = row.httpStatus.length > 0 ? `, HTTP ${row.httpStatus.join("/")}` : "";
-  return `${row.code.padEnd(18)} exit ${row.exitCode}${http}: ${row.condition}`;
+  return `${row.code.padEnd(CODE_WIDTH)} exit ${row.exitCode}${http}: ${row.condition}`;
 }
 
 // ── the entry point: errors no command handled ─────────────────────────────────────────────────

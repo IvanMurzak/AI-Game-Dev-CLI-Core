@@ -107,6 +107,7 @@ Scripts and AI agents can rely on these in every engine CLI:
 | `0` | Success | |
 | `1` | Unexpected error | `ERROR` |
 | `2` | Bad command line or tool arguments, unknown tool or project | `USAGE`, `NOT_FOUND` |
+| `4` | The account must accept the new Terms first: open the link in the message | `LEGAL_ACCEPTANCE_REQUIRED` |
 | `6` | The command ran and failed, or there is no usable sign-in | `TOOL_FAILED`, `COMPILATION_FAILED`, `NOT_AUTHENTICATED` |
 | `7` | The server or the engine plugin cannot be reached | `UNREACHABLE` |
 | `8` | Tests failed | |
