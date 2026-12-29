@@ -278,6 +278,14 @@ describe.skipIf(isWindows)("a saved sign-in whose read times out (DEV-1240)", { 
     fs.rmSync(signedOut.credentialsPath);
     expect(await removed).toEqual({ status: "missing" });
 
+    // Locked for a moment: what was read stands.
+    resetPowerShellHostCache();
+    const locked = savedSignIn(fakeHost(freshDir(), 1, 1));
+    const read = locked.readStateAsync();
+    fs.rmSync(locked.credentialsPath);
+    fs.mkdirSync(locked.credentialsPath); // reading it fails, for root too
+    expect((await read).status).toBe("ok");
+
     resetPowerShellHostCache();
     const switched = savedSignIn(fakeHost(freshDir(), 1, 1));
     const replaced = switched.readStateAsync();

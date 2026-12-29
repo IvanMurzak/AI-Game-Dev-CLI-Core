@@ -549,9 +549,11 @@ export class MachineCredentialStore {
         state = undecryptable(err);
       }
       const current = this.readFile();
-      if (!Buffer.isBuffer(current)) return current;
-      const settled = current.equals(file) && !readTimedOut(state);
-      if (settled || retried || Date.now() >= deadline) return state;
+      const changed = Buffer.isBuffer(current) && !current.equals(file);
+      // A file that is only locked right now (an antivirus, a peer replacing it) does not void what was read.
+      if (!Buffer.isBuffer(current) && current.status === "missing") return current;
+      const outOfTime = deadline - Date.now() < 50; // a timer may fire a little early
+      if (!(changed || readTimedOut(state)) || retried || outOfTime) return state;
     }
   }
 
@@ -572,7 +574,7 @@ export class MachineCredentialStore {
         signal?.addEventListener("abort", onAbort, { once: true });
         if (deadline !== Infinity) {
           const late = Object.assign(new Error("PowerShell did not answer in the caller's time"), { code: "ETIMEDOUT" });
-          timer = setTimeout(() => reject(late), deadline - Date.now());
+          timer = setTimeout(() => reject(late), Math.min(deadline - Date.now(), 2 ** 31 - 1)); // more overflows to 1 ms
         }
       });
       return await Promise.race([shared.result, ended]);
