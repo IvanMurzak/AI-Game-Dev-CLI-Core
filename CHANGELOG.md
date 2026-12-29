@@ -33,6 +33,23 @@ MINOR component is the breaking-capable one (caret consumers on `^0.3.0` do not 
   that timed out, and the same sign-in can be saved again.
 - A PowerShell that ends without an error and without output reads as `unreadable`; it was `missing`, i.e. never signed in.
 
+### Fixed — a renewed token that could not be saved no longer costs the user the sign-in (minor, DEV-1243)
+
+- When PowerShell hung after the server had renewed the token, the file kept the spent refresh token. The next process, or
+  this one a minute later, sent it again, and the server could revoke the whole sign-in. `MachineCredentialProvider` now
+  saves the renewed token again: at once, and in a process that stays three times more (1, then 5, then 15 minutes
+  later). PowerShell then runs outside the credential lock, and a newer token, another account or a sign-out in the file
+  is never overwritten.
+- `getAccessToken` and `refresh` wait for the first of these tries, up to 20 s or until `signal`, so a CLI that calls
+  `process.exit` after its command has saved it when PowerShell answers in that time. A process that ends by itself
+  stays up to 60 s for a try under way (longer only while another process holds the credential lock), not for the next one.
+  If PowerShell answers in none of them, the file keeps the spent token.
+- Until it is saved, every `MachineCredentialStore` of the process reads the renewed token instead of the spent one in the
+  file, a sign-out revokes it, and it is never sent twice.
+- A renewal starts PowerShell three times instead of four: `MachineCredentialStore.writeFamily` takes the `state` read
+  under the same lock hold, and uses it only while the file is unchanged.
+- `process.exit` stops a PowerShell that an asynchronous read or write still waits for; it was left running.
+
 ### Added — why a saved sign-in could not be read (minor, DEV-1240)
 
 - `codecFailure` (`CredentialCodecFailure`) on the `unreadable` state of `readState` and on
