@@ -125,13 +125,14 @@ describe("a renewed token that could not be saved (DEV-1243)", () => {
     const { codec, onDisk, change, server, newProvider } = setup();
     const provider = newProvider();
     await provider.getAccessToken();
+    await newProvider().refresh(); // twice: the file still holds the first spent token
     change((document) => { document.families!.plugin = { accessToken: "p1", refreshToken: "pr1" }; });
-    expect(await provider.getAccessToken()).toBe("a1"); // read from the changed file, which has the spent token
-    expect(server.sent).toEqual(["r0"]);
+    expect(await provider.getAccessToken()).toBe("a2"); // read from the changed file, which has the spent token
+    expect(server.sent).toEqual(["r0", "r1"]);
 
     codec.down = false;
     await vi.advanceTimersByTimeAsync(MINUTE);
-    expect(onDisk().families).toMatchObject({ agent: { refreshToken: "r1" }, plugin: { refreshToken: "pr1" } });
+    expect(onDisk().families).toMatchObject({ agent: { refreshToken: "r2" }, plugin: { refreshToken: "pr1" } });
   });
 
   it.each([
