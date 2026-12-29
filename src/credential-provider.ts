@@ -218,8 +218,13 @@ export interface CredentialCallOptions {
  */
 const SAVE_RETRY_DELAYS_MS: readonly number[] = [60_000, 5 * 60_000, 15 * 60_000];
 
+interface PendingSave {
+  running?: Promise<void> | undefined;
+  timer?: NodeJS.Timeout;
+}
+
 /** The save under way or waiting for its timer, by credential file: one for all providers of the process. */
-const pendingSaves = new Map<string, { running: Promise<void> | undefined; timer?: NodeJS.Timeout }>();
+const pendingSaves = new Map<string, PendingSave>();
 
 /** Start saving the store's unsaved renewal, or join the try under way. Resolves after that try; never rejects. */
 function saveRenewal(
@@ -231,7 +236,7 @@ function saveRenewal(
   const pending = pendingSaves.get(key);
   if (pending?.running) return pending.running; // it takes in a newer renewal too
   clearTimeout(pending?.timer);
-  const save: { running: Promise<void> | undefined; timer?: NodeJS.Timeout } = { running: undefined };
+  const save: PendingSave = {};
   pendingSaves.set(key, save);
   save.running = (async () => {
     let failure: unknown;
@@ -243,13 +248,13 @@ function saveRenewal(
     }
     save.running = undefined;
     const [delay, ...rest] = delays;
-    if (!store.hasUnsavedRenewal) {
-      pendingSaves.delete(key);
-    } else if (delay === undefined) {
-      pendingSaves.delete(key);
-      onWarning(`Saving the renewed credential failed for good (${errorMessage(failure)}); it is kept in memory only.`);
-    } else {
+    if (store.hasUnsavedRenewal && delay !== undefined) {
       save.timer = setTimeout(() => void saveRenewal(store, onWarning, rest), delay).unref();
+      return;
+    }
+    pendingSaves.delete(key);
+    if (store.hasUnsavedRenewal) {
+      onWarning(`Saving the renewed credential failed for good (${errorMessage(failure)}); it is kept in memory only.`);
     }
   })();
   return save.running;

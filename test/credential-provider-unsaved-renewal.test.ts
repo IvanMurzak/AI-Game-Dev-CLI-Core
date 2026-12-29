@@ -20,6 +20,7 @@ import {
   type TokenRefresher,
 } from "../src/index.js";
 import { setDpapiTimeoutsForTests } from "../src/machine-credentials.js";
+import { isProcessAlive } from "../src/process.js";
 import { fixtures } from "./dist-build.js";
 
 /**
@@ -288,6 +289,7 @@ describe.skipIf(process.platform === "win32")("PowerShell hangs while the renewe
     await run(hung.dir);
     expect(hung.refreshToken()).toBe("r0"); // not covered: nothing could encrypt it
     const last = hung.pids().at(-1)!;
-    await vi.waitFor(() => expect(() => process.kill(last, 0)).toThrow(), { timeout: 5000 });
+    expect(last).toBeGreaterThan(0);
+    await vi.waitFor(() => expect(isProcessAlive(last)).toBe(false), { timeout: 5000 });
   });
 });
