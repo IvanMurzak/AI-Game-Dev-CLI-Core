@@ -3,7 +3,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 
-import { isErrno, writeFileAtomicSync } from "./atomic-file.js";
+import { writeFileAtomicSync } from "./atomic-file.js";
 import { errorMessage } from "./network-error.js";
 
 /**
@@ -135,11 +135,15 @@ export interface MachineCredentials {
  *    PowerShell codec is blocked by Constrained Language Mode, or the content is corrupted).
  *    Callers must surface "sign in required" and MUST NOT delete or overwrite the file until the
  *    user explicitly re-authorizes. This state is why `exists` alone is never a signed-in signal.
+ *    `codecFailure` is set when the codec did not decrypt it, a closed value that is safe to report.
+ *    `timeout` is not "sign in required": PowerShell did not answer, nothing is known about the
+ *    sign-in, which is most likely good. Never show it as signed out; try again
+ *    ({@link MachineCredentialStore.readStateAsync}).
  */
 export type MachineCredentialStoreState =
   | { status: "ok"; credentials: MachineCredentials }
   | { status: "missing" }
-  | { status: "unreadable"; reason: string; cause?: unknown };
+  | { status: "unreadable"; reason: string; cause?: unknown; codecFailure?: CredentialCodecFailure };
 
 /**
  * Thrown by {@link MachineCredentialStore.read} / {@link MachineCredentialStore.rotate} when the
@@ -148,9 +152,13 @@ export type MachineCredentialStoreState =
  * CLOSED instead of overwriting a credential file the user can still recover (04 §1).
  */
 export class MachineCredentialStoreUnreadableError extends Error {
-  constructor(reason: string, cause?: unknown) {
+  /** As in the `unreadable` {@link MachineCredentialStoreState}: `timeout` means "try again", never "signed out". */
+  readonly codecFailure?: CredentialCodecFailure;
+
+  constructor(reason: string, cause?: unknown, codecFailure?: CredentialCodecFailure) {
     super(`machine credential store unreadable: ${reason}`, cause === undefined ? undefined : { cause });
     this.name = "MachineCredentialStoreUnreadableError";
+    if (codecFailure !== undefined) this.codecFailure = codecFailure;
   }
 }
 
@@ -247,6 +255,10 @@ export function credentialCodecFailure(err: unknown): CredentialCodecFailure {
   if (code === "EPERM" || code === "UNKNOWN") return "refused";
   return typeof stderr === "string" && LANGUAGE_MODE_ERROR.test(stderr) ? "refused" : "other";
 }
+
+/** The read did not finish in time: nothing is known about the document, not even that it is damaged. */
+export const readTimedOut = (state: MachineCredentialStoreState | null): boolean =>
+  state?.status === "unreadable" && credentialCodecFailure(state.cause) === "timeout";
 
 export class MachineCredentialStoreUnwritableError extends Error {
   /** Why the codec could not run, classified from `cause`. */
@@ -491,54 +503,53 @@ export class MachineCredentialStore {
    * user explicitly re-authorizes.
    */
   readState(): MachineCredentialStoreState {
-    let raw: Buffer;
+    const file = this.readFile();
+    if (!Buffer.isBuffer(file)) return file;
     try {
-      if (!fs.existsSync(this.credentialsPath)) {
-        return { status: "missing" };
+      return parseDocument(this._codec.decrypt(file));
+    } catch (err) {
+      return undecryptable(err);
+    }
+  }
+
+  /**
+   * {@link readState} for a caller that can wait. A cold PowerShell start blocks nothing and gets
+   * more time than the synchronous call's 20 s: up to `DPAPI_TIMEOUTS_MS.warmUp`, twice. While the
+   * codec answers in this process, and for any other codec, it is the plain {@link readState}.
+   * Takes no lock, and a holder of the credential lock must not call it: the wait outlasts
+   * `LOCK_STALE_MS`. `signal` ends the wait: the promise then rejects with its reason, as an
+   * aborted read says nothing about the sign-in.
+   */
+  async readStateAsync(signal?: AbortSignal): Promise<MachineCredentialStoreState> {
+    if (this._codec !== dpapiCredentialCodec) return this.readState();
+    if (dpapiWarm) {
+      const state = this.readState();
+      if (!readTimedOut(state)) return state;
+    }
+    const attempt = async (): Promise<MachineCredentialStoreState> => {
+      signal?.throwIfAborted();
+      // Read anew each time: another tool may have replaced the file during the wait.
+      const file = this.readFile();
+      if (!Buffer.isBuffer(file)) return file;
+      try {
+        return parseDocument(await dpapiTransformAsync("Unprotect", file, dpapiTimeoutsMs.warmUp, signal));
+      } catch (err) {
+        signal?.throwIfAborted();
+        return undecryptable(err);
       }
-      raw = fs.readFileSync(this.credentialsPath);
-    } catch (err) {
-      return {
-        status: "unreadable",
-        reason: `reading the credential file failed: ${errorMessage(err)}`,
-        cause: err,
-      };
-    }
-    if (raw.length === 0) {
-      return { status: "missing" };
-    }
+    };
+    const first = await attempt();
+    return readTimedOut(first) ? attempt() : first;
+  }
 
-    let plaintext: Buffer;
+  /** The bytes of the credential file, or the state of a store that has none to decrypt. */
+  private readFile(): Buffer | MachineCredentialStoreState {
     try {
-      plaintext = this._codec.decrypt(raw);
+      if (!fs.existsSync(this.credentialsPath)) return { status: "missing" };
+      const raw = fs.readFileSync(this.credentialsPath);
+      return raw.length === 0 ? { status: "missing" } : raw;
     } catch (err) {
-      // The raw codec error (PowerShell's exception text and command line) stays on `cause`.
-      return {
-        status: "unreadable",
-        reason:
-          err instanceof PowerShellHostUnavailableError
-            ? err.message
-            : isErrno(err, "ETIMEDOUT")
-              ? STORED_SIGN_IN_READ_TIMEOUT_REASON
-              : STORED_SIGN_IN_UNREADABLE_REASON,
-        cause: err,
-      };
-    }
-
-    const json = plaintext.toString("utf-8");
-    if (json.trim().length === 0) {
-      return { status: "missing" };
-    }
-
-    try {
-      return { status: "ok", credentials: JSON.parse(json) as MachineCredentials };
-    } catch (err) {
-      // SECURITY (review B1): never interpolate the parse error into the reason — V8's
-      // "Unexpected token" message quotes head-of-input bytes, i.e. DECRYPTED store content
-      // (potential token material), and `reason` is a UI/telemetry surface that also rides
-      // MachineCredentialStoreUnreadableError.message. The raw error stays on `cause` for
-      // programmatic access only.
-      return { status: "unreadable", reason: STORED_SIGN_IN_UNREADABLE_REASON, cause: err };
+      return { status: "unreadable", reason: `reading the credential file failed: ${errorMessage(err)}`, cause: err };
     }
   }
 
@@ -555,7 +566,7 @@ export class MachineCredentialStore {
     if (state.status === "missing") {
       return null;
     }
-    throw new MachineCredentialStoreUnreadableError(state.reason, state.cause);
+    throw unreadableError(state);
   }
 
   /**
@@ -602,7 +613,9 @@ export class MachineCredentialStore {
    *
    * Fails CLOSED on an unreadable store unless `options.replaceUnreadable` is set — pass it ONLY
    * from an explicit user re-authorization flow (a fresh login owns the store; a background writer
-   * never does).
+   * never does). Even then a read that timed out is not replaced: that document is not damaged, and
+   * its other families would be lost. It throws {@link MachineCredentialStoreUnwritableError}, so
+   * the login can be saved again.
    */
   writeFamily(
     name: "agent" | "plugin" | "legacy",
@@ -610,8 +623,9 @@ export class MachineCredentialStore {
     options: { serverTarget?: string; subject?: string; replaceUnreadable?: boolean } = {},
   ): MachineCredentials {
     const state = this.readState();
-    if (state.status === "unreadable" && options.replaceUnreadable !== true) {
-      throw new MachineCredentialStoreUnreadableError(state.reason, state.cause);
+    if (state.status === "unreadable") {
+      if (options.replaceUnreadable !== true) throw unreadableError(state);
+      if (readTimedOut(state)) throw new MachineCredentialStoreUnwritableError(CODEC_ENCRYPT_FAILURE_REASON, state.cause);
     }
     const current = state.status === "ok" ? state.credentials : {};
     const adopted = adoptToV2(current);
@@ -633,6 +647,46 @@ export class MachineCredentialStore {
     if (fs.existsSync(this.credentialsPath)) {
       fs.rmSync(this.credentialsPath);
     }
+  }
+}
+
+/** The error of an `unreadable` state, with its codec failure. */
+export const unreadableError = (
+  state: Extract<MachineCredentialStoreState, { status: "unreadable" }>,
+): MachineCredentialStoreUnreadableError =>
+  new MachineCredentialStoreUnreadableError(state.reason, state.cause, state.codecFailure);
+
+/** The state of a file the codec did not decrypt. The raw error (PowerShell's text, its command line) stays on `cause`. */
+function undecryptable(err: unknown): MachineCredentialStoreState {
+  const codecFailure = credentialCodecFailure(err);
+  return {
+    status: "unreadable",
+    reason:
+      err instanceof PowerShellHostUnavailableError
+        ? err.message
+        : codecFailure === "timeout"
+          ? STORED_SIGN_IN_READ_TIMEOUT_REASON
+          : STORED_SIGN_IN_UNREADABLE_REASON,
+    cause: err,
+    codecFailure,
+  };
+}
+
+/** The state a decrypted document stands for. */
+function parseDocument(plaintext: Buffer): MachineCredentialStoreState {
+  const json = plaintext.toString("utf-8");
+  if (json.trim().length === 0) {
+    return { status: "missing" };
+  }
+  try {
+    return { status: "ok", credentials: JSON.parse(json) as MachineCredentials };
+  } catch (err) {
+    // SECURITY (review B1): never interpolate the parse error into the reason — V8's
+    // "Unexpected token" message quotes head-of-input bytes, i.e. DECRYPTED store content
+    // (potential token material), and `reason` is a UI/telemetry surface that also rides
+    // MachineCredentialStoreUnreadableError.message. The raw error stays on `cause` for
+    // programmatic access only.
+    return { status: "unreadable", reason: STORED_SIGN_IN_UNREADABLE_REASON, cause: err };
   }
 }
 
@@ -773,7 +827,8 @@ export function isHostStartFailure(err: unknown): boolean {
 /**
  * Time budgets (ms) for the DPAPI PowerShell codec: every synchronous round trip, and the
  * ASYNCHRONOUS warm-up a login commit runs before it takes the credential lock (tried once more, within
- * the `call` budget, when that may help: `prepareCodec`).
+ * the `call` budget, when that may help: `prepareCodec`). A read that can wait (`readStateAsync`) has the
+ * `warmUp` budget twice.
  *
  * Why a warm-up (GlitchTip desktop #1260): a warm round trip costs 165–365 ms, but a COLD Windows
  * PowerShell 5.1 start — first launch after boot, an old laptop on a spinning disk, Defender
@@ -844,32 +899,51 @@ function orderedHosts(resolution: PowerShellHostResolution): string[] {
  */
 async function warmUpDpapi(timeoutMs: number, signal?: AbortSignal): Promise<Error | undefined> {
   if (dpapiWarm) return undefined;
-  const { args, env } = dpapiInvocation("Protect", Buffer.from([0]));
+  try {
+    await dpapiTransformAsync("Protect", Buffer.from([0]), timeoutMs, signal);
+    return undefined;
+  } catch (err) {
+    return err as Error;
+  }
+}
+
+/** {@link dpapiTransform} without blocking the event loop, with the caller's own time budget. */
+async function dpapiTransformAsync(
+  action: "Protect" | "Unprotect",
+  input: Buffer,
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<Buffer> {
+  const { args, env } = dpapiInvocation(action, input);
   const resolution = resolvePowerShellHosts();
   const hosts = orderedHosts(resolution);
   for (const host of hosts) {
-    const err = await new Promise<Error | undefined>((resolve) => {
-      // Node throws some spawn errors (EPERM, UNKNOWN: a policy or an antivirus) instead of reporting them.
-      try {
+    let output: string;
+    try {
+      // Node throws some spawn errors (EPERM, UNKNOWN: a policy or an antivirus) instead of reporting them:
+      // inside the promise's executor a throw rejects it.
+      output = await new Promise<string>((resolve, reject) => {
         execFile(host, args, { env, timeout: timeoutMs, windowsHide: true, signal }, (error, stdout, stderr) =>
-          resolve(error ? Object.assign(error, { stderr }) : stdout.trim() === "" ? noDpapiOutput() : undefined),
+          error ? reject(Object.assign(error, { stderr })) : resolve(stdout.trim()),
         );
-      } catch (error) {
-        resolve(error as Error);
-      }
-    });
-    if (err && isHostStartFailure(err)) continue;
-    if (!err) {
-      resolution.spawnable = host;
-      dpapiWarm = true;
+      });
+    } catch (err) {
+      if (isHostStartFailure(err)) continue;
+      throw err;
     }
-    return err;
+    if (output === "") throw noDpapiOutput();
+    resolution.spawnable = host;
+    dpapiWarm = true;
+    return Buffer.from(output, "base64");
   }
-  return hostUnavailable(hosts);
+  throw hostUnavailable(hosts);
 }
 
-/** `Protect` never yields nothing: written, an empty blob would read back as "no stored sign-in". */
-const noDpapiOutput = (): Error => new Error("PowerShell exited without returning the protected document");
+/**
+ * Neither direction ever yields nothing: written, an empty blob would read back as "no stored sign-in", and
+ * a read that returned nothing would pass for one.
+ */
+const noDpapiOutput = (): Error => new Error("PowerShell exited without returning the document");
 
 const hostUnavailable = (tried: readonly string[]): PowerShellHostUnavailableError =>
   new PowerShellHostUnavailableError(
@@ -928,7 +1002,7 @@ function dpapiTransform(action: "Protect" | "Unprotect", input: Buffer): Buffer 
       throw err;
     }
     resolution.spawnable = host;
-    if (action === "Protect" && stdout.trim() === "") throw noDpapiOutput();
+    if (stdout.trim() === "") throw noDpapiOutput();
     dpapiWarm = true;
     return Buffer.from(stdout.trim(), "base64");
   }

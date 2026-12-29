@@ -7,6 +7,7 @@ import {
   credentialCodecFailure,
   documentSchemaVersion,
   effectiveFamilies,
+  readTimedOut,
   type CredentialCodecFailure,
   type MachineCredentials,
   type MachineCredentialStore,
@@ -340,10 +341,6 @@ function safeReadState(store: MachineCredentialStore): StoreRead {
   }
 }
 
-/** The codec did not answer in time: nothing is known about the document, not even that it is damaged. */
-const readTimedOut = (state: StoreRead): state is Extract<StoreRead, { status: "unreadable" }> =>
-  state?.status === "unreadable" && credentialCodecFailure(state.cause) === "timeout";
-
 /**
  * Why a commit path aborted without writing (review fix B2):
  *  - `guard-premise-changed` — the store's subject changed between the lock-free guard
@@ -431,7 +428,7 @@ export async function commitFamilyUnderHold(params: FamilyCommitParams): Promise
         ...(stored ? { replaced: stored } : {}),
       };
     }
-    if (readTimedOut(state)) {
+    if (state?.status === "unreadable" && readTimedOut(state)) {
       throw new MachineCredentialStoreUnwritableError(CODEC_ENCRYPT_FAILURE_REASON, state.cause);
     }
     // Plain path: a mismatch appearing since the lock-free evaluation voids the premise.

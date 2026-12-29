@@ -4,8 +4,11 @@ import { engineAdapters } from "./engine-adapter.js";
 import {
   MachineCredentialStoreUnreadableError,
   effectiveFamilies,
+  readTimedOut,
+  unreadableError,
   type MachineCredentials,
   type MachineCredentialStore,
+  type MachineCredentialStoreState,
   type MachineTokenFamily,
 } from "./machine-credentials.js";
 import { errorMessage } from "./network-error.js";
@@ -271,7 +274,8 @@ export class MachineCredentialProvider {
    * True when a usable (access-token-bearing) credential is present on disk for `plane`
    * (default `plugin` — see {@link CredentialPlane} for how each plane resolves to a family).
    * Never throws — an unreadable store reads as signed-out here (04 §1: surface "sign in
-   * required").
+   * required"). So `false` is not "signed out" when PowerShell did not answer in time: a surface that
+   * shows the sign-in state asks {@link MachineCredentialStore.readStateAsync} instead.
    */
   isSignedIn(plane: CredentialPlane = "plugin"): boolean {
     const current = this.safeRead();
@@ -289,15 +293,17 @@ export class MachineCredentialProvider {
    * Throws {@link LoginRequiredError} when signed out or when the token is expired and the family
    * is dead / the refresh failed; {@link CredentialLockBusyError} when the token is expired and
    * the lock stayed contended (retry later — NOT a sign-in problem); and
-   * {@link MachineCredentialStoreUnreadableError} when the token is expired and the store is
-   * unreadable (04 §1 "sign in required (store unreadable)" — the file is never touched).
+   * {@link MachineCredentialStoreUnreadableError} when the token is expired and the store turned
+   * unreadable under the lock, or when the first read timed out (`codecFailure: "timeout"`: retry later
+   * — NOT a sign-in problem either). The file is never touched. That first read waits for a cold
+   * PowerShell without blocking ({@link MachineCredentialStore.readStateAsync}); `signal` ends the wait.
    * A refresh failure while the current token is still valid returns the current token.
    */
   async getAccessToken(
     options: { family?: CredentialPlane; signal?: AbortSignal } = {},
   ): Promise<string> {
     const plane = options.family ?? "plugin";
-    const current = this.readOrThrowLoginRequired();
+    const current = await this.readOrThrowLoginRequired(options.signal);
     const resolved = current === null ? null : this.resolvePlane(current, plane);
     if (!resolved?.family.accessToken) {
       throw new LoginRequiredError("not signed in");
@@ -344,7 +350,7 @@ export class MachineCredentialProvider {
     options: { family?: CredentialPlane; signal?: AbortSignal } = {},
   ): Promise<MachineCredentials> {
     const plane = options.family ?? "plugin";
-    const current = this.readOrThrowLoginRequired();
+    const current = await this.readOrThrowLoginRequired(options.signal);
     const resolved = current === null ? null : this.resolvePlane(current, plane);
     if (current === null || !resolved?.family.refreshToken) {
       throw new LoginRequiredError("no refresh token");
@@ -484,7 +490,7 @@ export class MachineCredentialProvider {
       // c1 review A3: unreadable mid-refresh is busy/transient — NEVER a signal to overwrite.
       return {
         kind: "unreadable",
-        error: new MachineCredentialStoreUnreadableError(state.reason, state.cause),
+        error: unreadableError(state),
       };
     }
     const document = state.status === "ok" ? state.credentials : null;
@@ -709,15 +715,23 @@ export class MachineCredentialProvider {
     return null;
   }
 
-  /** Read for the entry points: unreadable → distinct "sign in required (store unreadable)". */
-  private readOrThrowLoginRequired(): MachineCredentials | null {
-    const state = this.safeReadState();
-    if (state === null) {
+  /**
+   * Read for the entry points: unreadable → distinct "sign in required (store unreadable)", except a read
+   * that timed out: the user is most likely signed in, so that is the store's own, retryable error.
+   */
+  private async readOrThrowLoginRequired(signal: AbortSignal | undefined): Promise<MachineCredentials | null> {
+    let state: MachineCredentialStoreState;
+    try {
+      state = await this._store.readStateAsync(signal);
+    } catch (err) {
+      if (signal?.aborted) throw err;
+      this.warnReadFailed(err);
       throw new LoginRequiredError("reading the machine credential store failed");
     }
     if (state.status === "unreadable") {
       // 04 §1: a distinct signed-out state; the file is NEVER deleted or overwritten here.
       this._onWarning(`Machine credential store is unreadable: ${state.reason}`);
+      if (readTimedOut(state)) throw unreadableError(state);
       throw new LoginRequiredError(`machine credential store unreadable (${state.reason})`);
     }
     return state.status === "ok" ? state.credentials : null;
@@ -728,15 +742,17 @@ export class MachineCredentialProvider {
     return state?.status === "ok" ? state.credentials : null;
   }
 
-  private safeReadState(): ReturnType<MachineCredentialStore["readState"]> | null {
+  private safeReadState(): MachineCredentialStoreState | null {
     try {
       return this._store.readState();
     } catch (err) {
-      this._onWarning(
-        `Reading the machine credential store failed: ${errorMessage(err)}`,
-      );
+      this.warnReadFailed(err);
       return null;
     }
+  }
+
+  private warnReadFailed(err: unknown): void {
+    this._onWarning(`Reading the machine credential store failed: ${errorMessage(err)}`);
   }
 
   /**

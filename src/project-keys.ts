@@ -10,6 +10,7 @@ import {
   MACHINE_STORE_DIR_NAME,
   defaultCredentialCodec,
   effectiveFamilies,
+  readTimedOut,
   type CredentialCodec,
 } from "./machine-credentials.js";
 import { errorMessage } from "./network-error.js";
@@ -525,7 +526,7 @@ async function resolveProjectKey(options: GetOrMintProjectKeyOptions, forceMint:
     const store = options.store ?? new ProjectKeyStore(options.credentials.store.baseDirectory);
     const transport = options.transport ?? new HttpProjectKeyTransport();
 
-    const login = currentLogin(options.credentials, options.issuer);
+    const login = await currentLogin(options.credentials, options.issuer);
     if (login.kind === "no-login") return login;
 
     // Reuse needs only the account identity + the key's own validity — never the access token, so
@@ -636,14 +637,15 @@ type LoginState = { kind: "ok"; sub: string | undefined } | { kind: "no-login"; 
  * another server's access token here would leak it, so a mismatch is `no-login`. The account `sub`
  * is the stored `subject`, else the `sub` claim of the agent/plugin/legacy access token.
  */
-function currentLogin(credentials: MachineCredentialProvider, issuer: string): LoginState {
-  let document;
-  try {
-    document = credentials.store.read();
-  } catch {
-    return { kind: "no-login", reason: "the machine credential store is unreadable — sign in again" };
+async function currentLogin(credentials: MachineCredentialProvider, issuer: string): Promise<LoginState> {
+  const state = await credentials.store.readStateAsync();
+  if (state.status === "unreadable") {
+    // A read that timed out says "retry": the user is most likely signed in.
+    const reason = readTimedOut(state) ? state.reason : "the machine credential store is unreadable — sign in again";
+    return { kind: "no-login", reason };
   }
-  if (!document) return { kind: "no-login", reason: "not signed in" };
+  if (state.status === "missing") return { kind: "no-login", reason: "not signed in" };
+  const document = state.credentials;
   const target = typeof document.serverTarget === "string" && document.serverTarget ? document.serverTarget : DEFAULT_CLOUD_BASE_URL;
   const origin = issuerOrigin(issuer);
   const targetOrigin = safeOrigin(target);
