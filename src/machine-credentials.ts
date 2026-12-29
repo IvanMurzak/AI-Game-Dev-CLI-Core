@@ -1,4 +1,4 @@
-import { execFile, execFileSync } from "node:child_process";
+import { execFile, execFileSync, type ChildProcess } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -414,7 +414,7 @@ interface RenewedFamily {
   renewed: MachineTokenFamily;
 }
 
-/** By file path, for all stores and providers of this process. */
+/** By {@link MachineCredentialStore.renewalKey}, for all stores and providers of this process. */
 const unsavedRenewals = new Map<string, UnsavedRenewal>();
 
 /** The file bytes a state was read from: they prove that the file has not changed since. */
@@ -516,7 +516,7 @@ export class MachineCredentialStore {
     }
 
     writeFileAtomicSync(this.credentialsPath, bytes);
-    unsavedRenewals.delete(this.credentialsPath); // a document made from a read holds them; any other replaces the sign-in
+    unsavedRenewals.delete(this.renewalKey); // a document made from a read holds them; any other replaces the sign-in
   }
 
   /**
@@ -572,9 +572,9 @@ export class MachineCredentialStore {
   private stateOf(file: Buffer, plaintext: Buffer): MachineCredentialStoreState {
     const state = parseDocument(plaintext);
     if (state.status === "ok" && state.credentials) {
-      for (const [name, entry] of Object.entries(unsavedRenewals.get(this.credentialsPath)?.families ?? {})) {
+      for (const [name, entry] of Object.entries(unsavedRenewals.get(this.renewalKey)?.families ?? {})) {
         if (isSpent(effectiveFamilies(state.credentials)[name], entry)) {
-          state.credentials = withFamily(state.credentials, name, entry.renewed);
+          state.credentials = withFamily(state.credentials, name, { ...entry.renewed });
         }
       }
     }
@@ -584,16 +584,25 @@ export class MachineCredentialStore {
 
   /** The state of `file` when it is the one an unsaved renewal is to replace: known without PowerShell. */
   private unsavedState(file: Buffer): MachineCredentialStoreState | undefined {
-    const unsaved = unsavedRenewals.get(this.credentialsPath);
+    const unsaved = unsavedRenewals.get(this.renewalKey);
     if (!unsaved?.file.equals(file)) return undefined;
     const state: MachineCredentialStoreState = { status: "ok", credentials: structuredClone(unsaved.credentials) };
     fileOfState.set(state, file);
     return state;
   }
 
+  /** @internal The store directory however it was spelled (relative, through a link, in another letter case). */
+  get renewalKey(): string {
+    try {
+      return fs.realpathSync.native(this._baseDirectory);
+    } catch {
+      return path.resolve(this._baseDirectory); // not created yet, or on a drive that cannot tell
+    }
+  }
+
   /** @internal True while this process holds a renewed sign-in that is not in the file. */
   get hasUnsavedRenewal(): boolean {
-    return unsavedRenewals.has(this.credentialsPath);
+    return unsavedRenewals.has(this.renewalKey);
   }
 
   /**
@@ -605,14 +614,15 @@ export class MachineCredentialStore {
     const file = fileOfState.get(state);
     const replaced = effectiveFamilies(state.credentials)[name];
     if (file === undefined || replaced === undefined) return;
-    const families = unsavedRenewals.get(this.credentialsPath)?.families ?? {};
+    const families = unsavedRenewals.get(this.renewalKey)?.families ?? {};
     // Renewed again before the save: the file still holds what the first renewal sent.
     const earlier = families[name];
     const spent = earlier && sameTokens(replaced, earlier.renewed) ? [...earlier.spent, replaced] : [replaced];
-    unsavedRenewals.set(this.credentialsPath, {
+    unsavedRenewals.set(this.renewalKey, {
       file,
-      credentials: withFamily(state.credentials, name, family),
-      families: { ...families, [name]: { spent, renewed: family } },
+      // Copies: the caller's document shares these objects, and changing it must not change what is saved.
+      credentials: structuredClone(withFamily(state.credentials, name, family)),
+      families: { ...families, [name]: { spent: structuredClone(spent), renewed: { ...family } } },
     });
   }
 
@@ -626,7 +636,7 @@ export class MachineCredentialStore {
   async saveRenewal(lock: MachineCredentialLock): Promise<void> {
     const deadline = Date.now() + dpapiTimeoutsMs.warmUp;
     const timeLeft = () => Math.max(1, deadline - Date.now());
-    const key = this.credentialsPath;
+    const key = this.renewalKey;
     for (let tries = 0; tries < 3; tries++) {
       const unsaved = unsavedRenewals.get(key);
       if (unsaved === undefined) return;
@@ -653,7 +663,7 @@ export class MachineCredentialStore {
       const bytes = await this.encryptAsync(serialize(credentials), timeLeft());
       const written = await lock.withLock(() => {
         if (unsavedRenewals.get(key) !== unsaved || !this.fileIs(file)) return false;
-        writeFileAtomicSync(key, bytes);
+        writeFileAtomicSync(this.credentialsPath, bytes);
         unsavedRenewals.delete(key);
         return true;
       });
@@ -839,7 +849,7 @@ export class MachineCredentialStore {
     if (fs.existsSync(this.credentialsPath)) {
       fs.rmSync(this.credentialsPath);
     }
-    unsavedRenewals.delete(this.credentialsPath);
+    unsavedRenewals.delete(this.renewalKey);
   }
 }
 
@@ -1102,6 +1112,14 @@ async function warmUpDpapi(timeoutMs: number, signal?: AbortSignal): Promise<Err
   return dpapiTransformAsync("Protect", Buffer.from([0]), timeoutMs, signal).then(() => undefined, (err: Error) => err);
 }
 
+/** The PowerShell processes that asynchronous calls wait for. */
+const waitedFor = new Set<ChildProcess>();
+
+/** On `process.exit`: Node would leave them running, with the document in their environment. */
+const stopWaitedFor = (): void => {
+  for (const child of waitedFor) child.kill();
+};
+
 /** {@link dpapiTransform} without blocking the event loop, with the caller's own time budget. */
 async function dpapiTransformAsync(
   action: "Protect" | "Unprotect",
@@ -1119,14 +1137,16 @@ async function dpapiTransformAsync(
       // inside the promise's executor a throw rejects it.
       output = await new Promise<string>((resolve, reject) => {
         const child = execFile(host, args, { env, timeout: timeoutMs, windowsHide: true, signal }, (error, stdout, stderr) => {
-          process.removeListener("exit", stopChild);
+          waitedFor.delete(child);
           if (error) reject(Object.assign(error, { stderr }));
           else resolve(stdout.trim());
         });
         child.stdin?.end(); // as the synchronous call: no input to wait for
-        // `process.exit` while it hangs: Node would leave it running, with the document in its environment.
-        const stopChild = () => void child.kill();
-        process.once("exit", stopChild);
+        if (waitedFor.size === 0) {
+          process.removeListener("exit", stopWaitedFor);
+          process.once("exit", stopWaitedFor);
+        }
+        waitedFor.add(child);
       });
     } catch (err) {
       if (isHostStartFailure(err)) continue;

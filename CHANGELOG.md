@@ -41,8 +41,9 @@ MINOR component is the breaking-capable one (caret consumers on `^0.3.0` do not 
   later). PowerShell then runs outside the credential lock, and a newer token, another account or a sign-out in the file
   is never overwritten.
 - `getAccessToken` and `refresh` wait for the first of these tries, up to 20 s or until `signal`, so a CLI that calls
-  `process.exit` after its command has saved it. A process that ends by itself stays up to 60 s for that try (longer only
-  while another process holds the credential lock). If PowerShell answers in none of them, the file keeps the spent token.
+  `process.exit` after its command has saved it when PowerShell answers in that time. A process that ends by itself
+  stays up to 60 s for a try under way (longer only while another process holds the credential lock), not for the next one.
+  If PowerShell answers in none of them, the file keeps the spent token.
 - Until it is saved, every `MachineCredentialStore` of the process reads the renewed token instead of the spent one in the
   file, a sign-out revokes it, and it is never sent twice.
 - A renewal starts PowerShell three times instead of four: `MachineCredentialStore.writeFamily` takes the `state` read

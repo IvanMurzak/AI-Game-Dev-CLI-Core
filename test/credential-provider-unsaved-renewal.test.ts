@@ -89,7 +89,7 @@ describe("a renewed token that could not be saved (DEV-1243)", () => {
     const warnings: string[] = [];
     const newStore = () => new MachineCredentialStore(dir, atRest);
     const newProvider = () => new MachineCredentialProvider(newStore(), server, { onWarning: (message) => warnings.push(message) });
-    return { codec, file, onDisk, change, server, warnings, newStore, newProvider };
+    return { dir, atRest, codec, file, onDisk, change, server, warnings, newStore, newProvider };
   }
 
   it("is saved by a later try, and the other family in the file stays", async () => {
@@ -251,6 +251,62 @@ describe("a renewed token that could not be saved (DEV-1243)", () => {
     expect(onDisk().families?.agent?.refreshToken).toBe("r2");
   });
 
+  it("a caller that changes the returned document does not change what is saved or read", async () => {
+    const { codec, onDisk, change, newProvider, newStore } = setup();
+    const returned = await newProvider().refresh();
+    delete returned.families!.agent!.refreshToken;
+    change((document) => { document.families!.plugin = { accessToken: "p1", refreshToken: "pr1" }; });
+    const read = newStore().readState(); // from the changed file: the renewed family goes into it
+    expect(read.status === "ok" && read.credentials?.families?.agent?.refreshToken).toBe("r1");
+    if (read.status === "ok") delete read.credentials!.families!.agent!.refreshToken;
+    codec.down = false;
+    await vi.advanceTimersByTimeAsync(MINUTE);
+    expect(onDisk().families?.agent?.refreshToken).toBe("r1");
+  });
+
+  it("a store that spells the same folder another way does not send the spent token", async () => {
+    const { dir, atRest, server, newProvider } = setup();
+    await newProvider().getAccessToken();
+    const link = path.join(freshDir(), "link");
+    fs.symlinkSync(dir, link, "junction");
+    const spellings = [link, `${dir}${path.sep}.`, path.relative(process.cwd(), dir)];
+    if (process.platform === "win32") spellings.push(dir.toUpperCase());
+    for (const spelling of spellings) {
+      const provider = new MachineCredentialProvider(new MachineCredentialStore(spelling, atRest), server);
+      expect(await provider.getAccessToken()).toBe("a1");
+    }
+    expect(server.sent).toEqual(["r0"]);
+  });
+
+  it("a warning sink that throws after the last try is no unhandled rejection", async () => {
+    const { server, newStore } = setup();
+    let thrown = 0;
+    const onWarning = (message: string) => {
+      if (!message.includes("for good")) return;
+      thrown++;
+      throw new Error("sink closed");
+    };
+    const unhandled = vi.fn();
+    process.on("unhandledRejection", unhandled);
+    try {
+      await new MachineCredentialProvider(newStore(), server, { onWarning }).getAccessToken();
+      await vi.advanceTimersByTimeAsync(30 * MINUTE);
+      vi.useRealTimers();
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    } finally {
+      process.off("unhandledRejection", unhandled);
+    }
+    expect(thrown).toBe(1);
+    expect(unhandled).not.toHaveBeenCalled();
+  });
+
+  it("the timers of the later tries do not keep a finished process alive", { timeout: 40_000 }, async () => {
+    const { dir } = setup();
+    vi.useRealTimers();
+    const run = promisify(execFile)(process.execPath, [path.join(fixtures, "renew-once.mjs"), dir, "cannot-save"], { timeout: 30_000 });
+    expect((await run).stdout).toBe("r0-access"); // rejects when the timeout had to end it
+  });
+
   it("writeFamily uses a state read before only while the file is unchanged", () => {
     const { codec, onDisk, change, newStore } = setup();
     codec.down = false;
@@ -313,6 +369,14 @@ describe.skipIf(process.platform === "win32")("PowerShell hangs while the renewe
     expect(await provider.getAccessToken()).toBe("a1");
     expect(refreshToken()).toBe("r1");
     expect(pids()).toHaveLength(4);
+  });
+
+  it("many stores waiting for PowerShell at once add one exit listener, and leave none that kills later", async () => {
+    const { dir } = setup(0, 0);
+    const before = process.listenerCount("exit");
+    const reads = Array.from({ length: 11 }, () => new MachineCredentialStore(dir, dpapiCredentialCodec).readStateAsync());
+    expect(process.listenerCount("exit")).toBeLessThanOrEqual(before + 1);
+    expect((await Promise.all(reads)).every((state) => state.status === "ok")).toBe(true);
   });
 
   it("the wait for the save ends with the signal, and holds no lock", async () => {

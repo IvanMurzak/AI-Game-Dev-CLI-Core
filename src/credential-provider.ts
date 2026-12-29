@@ -213,8 +213,8 @@ export interface CredentialCallOptions {
 
 /**
  * A renewed sign-in that could not be written is saved again at once, then after these delays. Only the
- * first try keeps a finished process alive (while its PowerShell runs, at most 60 s): the timers do not,
- * they are for a process that stays, such as the App. After the last one the next renewal saves.
+ * a try under way keeps a finished process alive (while its PowerShell runs, at most 60 s): the timers do
+ * not, they are for a process that stays, such as the App. After the last one the next renewal saves.
  */
 const SAVE_RETRY_DELAYS_MS: readonly number[] = [60_000, 5 * 60_000, 15 * 60_000];
 
@@ -225,7 +225,7 @@ interface PendingSave {
   timer?: NodeJS.Timeout;
 }
 
-/** The save under way or waiting for its timer, by credential file: one for all providers of the process. */
+/** The save under way or waiting for its timer, by store directory: one for all providers of the process. */
 const pendingSaves = new Map<string, PendingSave>();
 
 /** Start saving the store's unsaved renewal, or join the try under way. Resolves after that try; never rejects. */
@@ -234,7 +234,7 @@ function saveRenewal(
   onWarning: (message: string) => void,
   delays: readonly number[] = SAVE_RETRY_DELAYS_MS,
 ): Promise<void> {
-  const key = store.credentialsPath;
+  const key = store.renewalKey;
   const pending = pendingSaves.get(key);
   if (pending?.running) {
     pending.delays = delays; // the try under way takes in the newer renewal, which has all its tries left
@@ -259,7 +259,11 @@ function saveRenewal(
     }
     pendingSaves.delete(key);
     if (store.hasUnsavedRenewal) {
-      onWarning(`Saving the renewed credential failed for good (${errorMessage(failure)}); it is kept in memory only.`);
+      try {
+        onWarning(`Saving the renewed credential failed for good (${errorMessage(failure)}); it is kept in memory only.`);
+      } catch {
+        // a sink that throws: nobody may be waiting for this promise
+      }
     }
   })();
   return save.running;
