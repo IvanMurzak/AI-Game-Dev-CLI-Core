@@ -740,20 +740,24 @@ describe("MachineCredentialProvider — which token an engine CLI's HTTP call pr
   });
 
   it("refresh() whose rotation cannot be persisted hands back the IN-MEMORY token, not the stale on-disk one", async () => {
-    const store = freshStore({
+    const dir = freshDir();
+    const disk = new MachineCredentialStore(dir, identityCredentialCodec);
+    disk.write({
       version: 2,
       families: { plugin: { accessToken: "stale-at", refreshToken: "r", clientId: "c", scope: "mcp:plugin" } },
     });
-    const writeFamily = vi.spyOn(store, "writeFamily").mockImplementation(() => {
-      throw new Error("disk full");
+    const store = new MachineCredentialStore(dir, {
+      ...identityCredentialCodec,
+      encrypt: () => {
+        throw new Error("codec down");
+      },
     });
     const refresher = scriptedRefresher({ ok: true, accessToken: "fresh-at", refreshToken: "r2", expiresAt: iso(3_600_000) });
     const p = provider(store, refresher, { onWarning: () => {} });
 
     const document = await p.refresh({ family: "hub" });
 
-    expect(writeFamily).toHaveBeenCalledTimes(1);
-    expect(store.read()?.accessToken).toBe("stale-at"); // nothing was persisted …
+    expect(fs.readFileSync(disk.credentialsPath, "utf-8")).not.toContain("fresh-at"); // nothing was persisted …
     expect(document.accessToken).toBe("fresh-at"); // … yet the retry gets the rotated token
     expect(document.refreshToken).toBe("r2");
     expect(document.families?.plugin?.accessToken).toBe("fresh-at");

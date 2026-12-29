@@ -3,6 +3,7 @@ import { PersistedDeadFamilyMemo } from "./dead-family-memo.js";
 import { engineAdapters } from "./engine-adapter.js";
 import {
   MachineCredentialStoreUnreadableError,
+  dpapiCallTimeoutMs,
   effectiveFamilies,
   readTimedOut,
   unreadableError,
@@ -58,6 +59,9 @@ import {
  *     presents the other first-party client ids ({@link FIRST_PARTY_REFRESH_CLIENT_IDS}) and
  *     stamps the one that worked onto the family. A family with a STORED `clientId` is never
  *     re-tried with another id.
+ *  8. A rotation that could not be written (PowerShell did not answer) is never lost silently: every
+ *     store and provider of this process reads the rotated family instead of the spent one in the
+ *     file, and it is saved again outside the lock ({@link MachineCredentialStore.saveRenewal}).
  *
  * Failure honesty (04 §1 / c1 review A3): a store that turns **unreadable** during refresh is
  * busy/transient — the provider NEVER overwrites or deletes it; only an explicit re-auth flow
@@ -205,6 +209,50 @@ export interface CredentialCallOptions {
    * it the call fails with the timeout error. For a caller that must not cut a refresh already sent short.
    */
   readTimeoutMs?: number;
+}
+
+/**
+ * A renewed sign-in that could not be written is saved again at once, then after these delays. Only the
+ * first try keeps a finished process alive (while its PowerShell runs, at most 60 s): the timers do not,
+ * they are for a process that stays, such as the App. After the last one the next renewal saves.
+ */
+const SAVE_RETRY_DELAYS_MS: readonly number[] = [60_000, 5 * 60_000, 15 * 60_000];
+
+/** The save under way or waiting for its timer, by credential file: one for all providers of the process. */
+const pendingSaves = new Map<string, { running: Promise<void> | undefined; timer?: NodeJS.Timeout }>();
+
+/** Start saving the store's unsaved renewal, or join the try under way. Resolves after that try; never rejects. */
+function saveRenewal(
+  store: MachineCredentialStore,
+  onWarning: (message: string) => void,
+  delays: readonly number[] = SAVE_RETRY_DELAYS_MS,
+): Promise<void> {
+  const key = store.credentialsPath;
+  const pending = pendingSaves.get(key);
+  if (pending?.running) return pending.running; // it takes in a newer renewal too
+  clearTimeout(pending?.timer);
+  const save: { running: Promise<void> | undefined; timer?: NodeJS.Timeout } = { running: undefined };
+  pendingSaves.set(key, save);
+  save.running = (async () => {
+    let failure: unknown;
+    try {
+      // Its own lock object: the provider's may be held by the next refresh, and it is not reentrant.
+      await store.saveRenewal(new MachineCredentialLock(store.baseDirectory, { onWarning }));
+    } catch (err) {
+      failure = err;
+    }
+    save.running = undefined;
+    const [delay, ...rest] = delays;
+    if (!store.hasUnsavedRenewal) {
+      pendingSaves.delete(key);
+    } else if (delay === undefined) {
+      pendingSaves.delete(key);
+      onWarning(`Saving the renewed credential failed for good (${errorMessage(failure)}); it is kept in memory only.`);
+    } else {
+      save.timer = setTimeout(() => void saveRenewal(store, onWarning, rest), delay).unref();
+    }
+  })();
+  return save.running;
 }
 
 /** Internal outcome of one family-refresh attempt. */
@@ -478,7 +526,9 @@ export class MachineCredentialProvider {
     signal?: AbortSignal,
   ): Promise<RefreshOutcome> {
     try {
-      return await this._lock.withLock(() => this.criticalSection(name, snapshot, signal));
+      const outcome = await this._lock.withLock(() => this.criticalSection(name, snapshot, signal));
+      if (outcome.kind === "refreshed" && this._store.hasUnsavedRenewal) await this.waitForSave(signal);
+      return outcome;
     } catch (err) {
       if (err instanceof CredentialLockBusyError) {
         this._onWarning(
@@ -488,6 +538,23 @@ export class MachineCredentialProvider {
       }
       throw err;
     }
+  }
+
+  /**
+   * Save a renewal whose write failed, outside the lock. The call waits for the first try, up to one codec
+   * budget (20 s) or until `signal`: a CLI often calls `process.exit` right after its command, and
+   * a token that is lost then costs the user the whole sign-in. The try goes on after the wait.
+   */
+  private async waitForSave(signal: AbortSignal | undefined): Promise<void> {
+    const save = saveRenewal(this._store, this._onWarning);
+    if (signal?.aborted) return;
+    let stopWaiting!: () => void;
+    const waited = new Promise<void>((resolve) => (stopWaiting = resolve));
+    const timer = setTimeout(stopWaiting, dpapiCallTimeoutMs());
+    signal?.addEventListener("abort", stopWaiting, { once: true });
+    await Promise.race([save, waited]);
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", stopWaiting);
   }
 
   /**
@@ -638,9 +705,10 @@ export class MachineCredentialProvider {
       // Same lock hold (c1 review A1): the read-modify-write cycle is entirely inside the lock.
       // For `legacy` this rewrites a v1 document as v2 `families.legacy` (+ mirror while it is
       // the sole plugin-plane credential) — §3.7 / F11.1.
-      const written = this._store.writeFamily(name, rotated);
+      const written = this._store.writeFamily(name, rotated, { state });
       return { kind: "refreshed", family: rotated, document: written };
     } catch (err) {
+      this._store.keepRenewal(state, name, rotated); // saved again once the lock is released
       if (err instanceof MachineCredentialStoreUnreadableError) {
         // A3: something corrupted the store under us (a non-lock-honoring writer) — never
         // overwrite it. Keep the fresh token in memory so the command can proceed.

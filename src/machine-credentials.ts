@@ -4,6 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 
 import { isErrno, writeFileAtomicSync } from "./atomic-file.js";
+import type { MachineCredentialLock } from "./credential-lock.js";
 import { errorMessage } from "./network-error.js";
 
 /**
@@ -392,6 +393,35 @@ export const defaultCredentialCodec: CredentialCodec = isWindows
   ? dpapiCredentialCodec
   : identityCredentialCodec;
 
+/**
+ * A renewed sign-in the file does not hold yet, because it could not be written (PowerShell did not
+ * answer). The refresh token in the file is spent: sent again past the server's grace time, it revokes
+ * the whole sign-in. So every read in this process returns the renewed family instead.
+ */
+interface UnsavedRenewal {
+  /** The file as it was read under the lock hold of the renewal. */
+  file: Buffer;
+  /** The document that is to replace `file`. */
+  credentials: MachineCredentials;
+  /** Per family: the tokens in the file and the ones that replace them. */
+  families: Record<string, { spent: MachineTokenFamily; renewed: MachineTokenFamily }>;
+}
+
+/** By file path, for all stores and providers of this process. */
+const unsavedRenewals = new Map<string, UnsavedRenewal>();
+
+/** The file bytes a state was read from: they prove that the file has not changed since. */
+const fileOfState = new WeakMap<MachineCredentialStoreState, Buffer>();
+
+const sameTokens = (a: MachineTokenFamily | undefined, b: MachineTokenFamily): boolean =>
+  a !== undefined && a.accessToken === b.accessToken && a.refreshToken === b.refreshToken;
+
+/** `credentials` as a v2 document with the family `name` replaced and the v1 compat mirror applied. */
+function withFamily(credentials: MachineCredentials, name: string, family: MachineTokenFamily): MachineCredentials {
+  const adopted = adoptToV2(credentials);
+  return applyV1CompatMirror({ ...adopted, families: { ...adopted.families, [name]: family } });
+}
+
 /** How long {@link MachineCredentialStore.readStateAsync} may wait for PowerShell. No other codec waits. */
 export interface ReadStateOptions {
   /** Ends the wait. The read then rejects with the signal's reason: it says nothing about the sign-in. */
@@ -460,14 +490,9 @@ export class MachineCredentialStore {
    */
   write(credentials: MachineCredentials): void {
     // Serialize + encrypt BEFORE creating any file: a failure here must not touch the store.
-    const document: MachineCredentials = applyV1CompatMirror({
-      ...credentials,
-      version: documentSchemaVersion(credentials),
-    });
-    const json = JSON.stringify(document, undefinedOmittingReplacer, 2);
     let bytes: Buffer;
     try {
-      bytes = this._codec.encrypt(Buffer.from(json, "utf-8"));
+      bytes = this._codec.encrypt(serialize(credentials));
     } catch (err) {
       // SECURITY: static reason only — the raw error (which can quote command lines and codec
       // output) rides on `cause`, never in a message that reaches UI/telemetry.
@@ -520,9 +545,102 @@ export class MachineCredentialStore {
     const file = this.readFile();
     if (!Buffer.isBuffer(file)) return file;
     try {
-      return parseDocument(this._codec.decrypt(file));
+      return this.unsavedState(file) ?? this.stateOf(file, this._codec.decrypt(file));
     } catch (err) {
       return undecryptable(err);
+    }
+  }
+
+  /** The state of a decrypted `file`, with the renewals of this process that it does not hold yet. */
+  private stateOf(file: Buffer, plaintext: Buffer): MachineCredentialStoreState {
+    const state = parseDocument(plaintext);
+    if (state.status === "ok" && state.credentials) {
+      for (const [name, { spent, renewed }] of Object.entries(unsavedRenewals.get(this.credentialsPath)?.families ?? {})) {
+        if (sameTokens(effectiveFamilies(state.credentials)[name], spent)) {
+          state.credentials = withFamily(state.credentials, name, renewed);
+        }
+      }
+    }
+    fileOfState.set(state, file);
+    return state;
+  }
+
+  /** The state of `file` when it is the one an unsaved renewal is to replace: known without PowerShell. */
+  private unsavedState(file: Buffer): MachineCredentialStoreState | undefined {
+    const unsaved = unsavedRenewals.get(this.credentialsPath);
+    if (!unsaved?.file.equals(file)) return undefined;
+    const state: MachineCredentialStoreState = { status: "ok", credentials: structuredClone(unsaved.credentials) };
+    fileOfState.set(state, file);
+    return state;
+  }
+
+  /** @internal True while this process holds a renewed sign-in that is not in the file. */
+  get hasUnsavedRenewal(): boolean {
+    return unsavedRenewals.has(this.credentialsPath);
+  }
+
+  /**
+   * @internal Remember a renewed `family` whose write failed, for {@link saveRenewal}. Call it in the
+   * lock hold of the renewal; `state` is what {@link readState} returned in that hold.
+   */
+  keepRenewal(state: MachineCredentialStoreState, name: string, family: MachineTokenFamily): void {
+    const file = fileOfState.get(state);
+    const replaced = state.status === "ok" ? effectiveFamilies(state.credentials)[name] : undefined;
+    if (state.status !== "ok" || file === undefined || replaced === undefined) return;
+    const families = unsavedRenewals.get(this.credentialsPath)?.families ?? {};
+    // Renewed again before the save: the file still holds the tokens of the first renewal's request.
+    const earlier = families[name];
+    const spent = earlier && sameTokens(replaced, earlier.renewed) ? earlier.spent : replaced;
+    unsavedRenewals.set(this.credentialsPath, {
+      file,
+      credentials: withFamily(state.credentials, name, family),
+      families: { ...families, [name]: { spent, renewed: family } },
+    });
+  }
+
+  /**
+   * @internal One try to write the unsaved renewal. PowerShell runs before the lock is taken, for at most
+   * `DPAPI_TIMEOUTS_MS.warmUp`; the hold only compares the file with the one the document was made
+   * from and replaces it. A file changed meanwhile is read again: the renewal is dropped when the sign-in
+   * is gone or its tokens are no longer the spent ones, else it goes into the new document. Throws when
+   * nothing could be written; {@link hasUnsavedRenewal} tells the outcome.
+   */
+  async saveRenewal(lock: MachineCredentialLock): Promise<void> {
+    const deadline = Date.now() + dpapiTimeoutsMs.warmUp;
+    const timeLeft = () => Math.max(1, deadline - Date.now());
+    const key = this.credentialsPath;
+    for (let tries = 0; tries < 3; tries++) {
+      const unsaved = unsavedRenewals.get(key);
+      if (unsaved === undefined) return;
+      const state = await this.readStateAsync({ timeoutMs: timeLeft() });
+      if (unsavedRenewals.get(key) !== unsaved) continue; // renewed again meanwhile
+      if (state.status === "unreadable") throw unreadableError(state);
+      const current = state.status === "ok" && state.credentials ? effectiveFamilies(state.credentials) : {};
+      const file = fileOfState.get(state);
+      if (!file || !Object.entries(unsaved.families).some(([name, { renewed }]) => sameTokens(current[name], renewed))) {
+        unsavedRenewals.delete(key); // signed out, or a newer sign-in
+        return;
+      }
+      const bytes = await this.encryptAsync(serialize((state as { credentials: MachineCredentials }).credentials), timeLeft());
+      const written = await lock.withLock(() => {
+        const now = this.readFile();
+        if (unsavedRenewals.get(key) !== unsaved || !Buffer.isBuffer(now) || !now.equals(file)) return false;
+        writeFileAtomicSync(key, bytes);
+        unsavedRenewals.delete(key);
+        return true;
+      });
+      if (written) return;
+    }
+    throw new Error("the credential file kept changing");
+  }
+
+  private async encryptAsync(plaintext: Buffer, timeoutMs: number): Promise<Buffer> {
+    try {
+      return this._codec === dpapiCredentialCodec
+        ? await dpapiTransformAsync("Protect", plaintext, timeoutMs)
+        : this._codec.encrypt(plaintext);
+    } catch (err) {
+      throw new MachineCredentialStoreUnwritableError(CODEC_ENCRYPT_FAILURE_REASON, err);
     }
   }
 
@@ -541,9 +659,11 @@ export class MachineCredentialStore {
     for (let retried = false; ; retried = true) {
       const file = this.readFile();
       if (!Buffer.isBuffer(file)) return file;
+      const unsaved = this.unsavedState(file);
+      if (unsaved) return unsaved;
       let state: MachineCredentialStoreState;
       try {
-        state = parseDocument(await this.decryptShared(file, deadline, options.signal));
+        state = this.stateOf(file, await this.decryptShared(file, deadline, options.signal));
       } catch (err) {
         options.signal?.throwIfAborted();
         state = undecryptable(err);
@@ -667,29 +787,31 @@ export class MachineCredentialStore {
    * never does). Even then a read that timed out is not replaced: that document is not damaged, and
    * its other families would be lost. It throws {@link MachineCredentialStoreUnwritableError}, so
    * the login can be saved again.
+   *
+   * `options.state` saves the second decrypt: what {@link readState} returned in the SAME lock hold. It is
+   * used only while the file is still the one it was read from.
    */
   writeFamily(
     name: "agent" | "plugin" | "legacy",
     family: MachineTokenFamily,
-    options: { serverTarget?: string; subject?: string; replaceUnreadable?: boolean } = {},
+    options: { serverTarget?: string; subject?: string; replaceUnreadable?: boolean; state?: MachineCredentialStoreState } = {},
   ): MachineCredentials {
-    const state = this.readState();
+    const readFrom = options.state && fileOfState.get(options.state);
+    const file = readFrom && this.readFile();
+    const unchanged = Buffer.isBuffer(file) && file.equals(readFrom!);
+    const state = unchanged ? options.state! : this.readState();
     if (state.status === "unreadable") {
       if (options.replaceUnreadable !== true) throw unreadableError(state);
       if (readTimedOut(state)) throw new MachineCredentialStoreUnwritableError(CODEC_ENCRYPT_FAILURE_REASON, state.cause);
     }
     const current = state.status === "ok" ? state.credentials : {};
-    const adopted = adoptToV2(current);
-    const document = applyV1CompatMirror({
-      ...adopted,
+    const document: MachineCredentials = {
+      ...withFamily(current, name, family),
       ...(options.serverTarget !== undefined ? { serverTarget: options.serverTarget } : {}),
       ...(options.subject !== undefined ? { subject: options.subject } : {}),
-      families: {
-        ...adopted.families,
-        [name]: family,
-      },
-    });
+    };
     this.write(document);
+    unsavedRenewals.delete(this.credentialsPath); // `current` held them, or the file no longer needs them
     return document;
   }
 
@@ -737,6 +859,12 @@ function parseDocument(plaintext: Buffer): MachineCredentialStoreState {
     // programmatic access only.
     return { status: "unreadable", reason: STORED_SIGN_IN_UNREADABLE_REASON, cause: err };
   }
+}
+
+/** The plaintext of the credential file for `credentials`. */
+function serialize(credentials: MachineCredentials): Buffer {
+  const document = applyV1CompatMirror({ ...credentials, version: documentSchemaVersion(credentials) });
+  return Buffer.from(JSON.stringify(document, undefinedOmittingReplacer, 2), "utf-8");
 }
 
 /** JSON replacer that omits `undefined`-valued keys (matches C# `JsonIgnoreCondition.WhenWritingNull`). */
@@ -904,6 +1032,9 @@ export function setDpapiTimeoutsForTests(timeoutsMs: typeof DPAPI_TIMEOUTS_MS | 
   dpapiTimeoutsMs = timeoutsMs ?? DPAPI_TIMEOUTS_MS;
 }
 
+/** @internal The budget of one synchronous codec call. */
+export const dpapiCallTimeoutMs = (): number => dpapiTimeoutsMs.call;
+
 /**
  * True while the last DPAPI round trips of this process were answered in time: the host and its assemblies
  * are then paged in, and a warm-up would only cost a spawn. A synchronous call that times out clears it.
@@ -963,6 +1094,7 @@ async function dpapiTransformAsync(
   const hosts = orderedHosts(resolution);
   for (const host of hosts) {
     let output: string;
+    let stopChild: (() => void) | undefined;
     try {
       // Node throws some spawn errors (EPERM, UNKNOWN: a policy or an antivirus) instead of reporting them:
       // inside the promise's executor a throw rejects it.
@@ -971,12 +1103,17 @@ async function dpapiTransformAsync(
           error ? reject(Object.assign(error, { stderr })) : resolve(stdout.trim()),
         );
         child.stdin?.end(); // as the synchronous call: no input to wait for
+        // `process.exit` while it hangs: Node would leave it running, with the document in its environment.
+        stopChild = () => child.kill();
+        process.once("exit", stopChild);
       });
     } catch (err) {
       if (isHostStartFailure(err)) continue;
       // It stopped answering in time: the next login commit waits for it asynchronously again.
       if (credentialCodecFailure(err) === "timeout") dpapiWarm = false;
       throw err;
+    } finally {
+      if (stopChild) process.removeListener("exit", stopChild);
     }
     if (output === "") throw noDpapiOutput();
     resolution.spawnable = host;
