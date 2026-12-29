@@ -463,6 +463,8 @@ async function readJson(response: Response): Promise<Record<string, unknown> | n
 
 /** Inputs to {@link getOrMintProjectKey} / {@link regenerateProjectKey}. */
 export interface GetOrMintProjectKeyOptions {
+  /** Limit for each read of the saved sign-in (there are two), as in `CredentialCallOptions`. */
+  readTimeoutMs?: number;
   /** The v2 routing pin (8 hex). */
   pin: string;
   /** The engine the key is for. */
@@ -528,7 +530,7 @@ async function resolveProjectKey(options: GetOrMintProjectKeyOptions, forceMint:
     const store = options.store ?? new ProjectKeyStore(options.credentials.store.baseDirectory);
     const transport = options.transport ?? new HttpProjectKeyTransport();
 
-    const login = await currentLogin(options.credentials, options.issuer);
+    const login = await currentLogin(options.credentials, options.issuer, options.readTimeoutMs);
     if (login.kind === "no-login") return login;
 
     // Reuse needs only the account identity + the key's own validity — never the access token, so
@@ -545,7 +547,7 @@ async function resolveProjectKey(options: GetOrMintProjectKeyOptions, forceMint:
 
     let accessToken: string;
     try {
-      accessToken = await options.credentials.getAccessToken({ family: "plugin" });
+      accessToken = await options.credentials.getAccessToken({ family: "plugin", readTimeoutMs: options.readTimeoutMs });
     } catch (err) {
       return noLogin(err instanceof Error ? err.message : String(err), (err as LoginRequiredError).codecFailure);
     }
@@ -645,13 +647,14 @@ type LoginState = { kind: "ok"; sub: string | undefined } | Extract<ProjectKeyRe
  * another server's access token here would leak it, so a mismatch is `no-login`. The account `sub`
  * is the stored `subject`, else the `sub` claim of the agent/plugin/legacy access token.
  */
-async function currentLogin(credentials: MachineCredentialProvider, issuer: string): Promise<LoginState> {
-  const state = await credentials.store.readStateAsync();
+async function currentLogin(credentials: MachineCredentialProvider, issuer: string, timeoutMs: number | undefined): Promise<LoginState> {
+  const state = await credentials.store.readStateAsync({ timeoutMs });
   if (state.status === "unreadable") {
     const reason = readTimedOut(state) ? state.reason : "the machine credential store is unreadable — sign in again";
     return noLogin(reason, state.codecFailure);
   }
-  if (state.status === "missing") return { kind: "no-login", reason: "not signed in" };
+  // A document of `null` parses, and holds no sign-in.
+  if (state.status === "missing" || !state.credentials) return { kind: "no-login", reason: "not signed in" };
   const document = state.credentials;
   const target = typeof document.serverTarget === "string" && document.serverTarget ? document.serverTarget : DEFAULT_CLOUD_BASE_URL;
   const origin = issuerOrigin(issuer);

@@ -392,6 +392,14 @@ export const defaultCredentialCodec: CredentialCodec = isWindows
   ? dpapiCredentialCodec
   : identityCredentialCodec;
 
+/** How long {@link MachineCredentialStore.readStateAsync} may wait for PowerShell. No other codec waits. */
+export interface ReadStateOptions {
+  /** Ends the wait. The read then rejects with the signal's reason: it says nothing about the sign-in. */
+  signal?: AbortSignal | undefined;
+  /** Limit of the whole read; past it the state is `unreadable`/`timeout`. Absent: two tries of 60 s. */
+  timeoutMs?: number | undefined;
+}
+
 /**
  * The shared machine credential store. Defaults to `~/.ai-game-dev/`; pass an explicit
  * `baseDirectory` for tests or for the `--project` per-project store (`<project>/.ai-game-dev/`),
@@ -400,6 +408,7 @@ export const defaultCredentialCodec: CredentialCodec = isWindows
 export class MachineCredentialStore {
   private readonly _baseDirectory: string;
   private readonly _codec: CredentialCodec;
+  private _decrypting: { file: Buffer; stop: AbortController; result: Promise<Buffer>; waiting: number } | undefined;
 
   constructor(baseDirectory?: string, codec: CredentialCodec = defaultCredentialCodec) {
     this._baseDirectory = baseDirectory ?? path.join(os.homedir(), MACHINE_STORE_DIR_NAME);
@@ -520,27 +529,61 @@ export class MachineCredentialStore {
   /**
    * {@link readState} for a caller that can wait: PowerShell blocks nothing and gets more time than
    * the synchronous call's 20 s, up to `DPAPI_TIMEOUTS_MS.warmUp`, twice. For any other codec it is
-   * the plain {@link readState}.
-   * Takes no lock, and a holder of the credential lock must not call it: the wait outlasts
-   * `LOCK_STALE_MS`. `signal` ends the wait: the promise then rejects with its reason, as an
-   * aborted read says nothing about the sign-in.
+   * the plain {@link readState}. Takes no lock, and a holder of the credential lock must not call it:
+   * the wait outlasts `LOCK_STALE_MS`.
+   *
+   * A file replaced or removed during the wait is read again, so an account that signed out meanwhile
+   * is not returned. Concurrent reads of the same file share one PowerShell.
    */
-  async readStateAsync(signal?: AbortSignal): Promise<MachineCredentialStoreState> {
+  async readStateAsync(options: ReadStateOptions = {}): Promise<MachineCredentialStoreState> {
     if (this._codec !== dpapiCredentialCodec) return this.readState();
-    const attempt = async (): Promise<MachineCredentialStoreState> => {
-      signal?.throwIfAborted();
-      // Read anew each time: another tool may have replaced the file during the wait.
+    const deadline = options.timeoutMs === undefined ? Infinity : Date.now() + options.timeoutMs;
+    for (let retried = false; ; retried = true) {
       const file = this.readFile();
       if (!Buffer.isBuffer(file)) return file;
+      let state: MachineCredentialStoreState;
       try {
-        return parseDocument(await dpapiTransformAsync("Unprotect", file, dpapiTimeoutsMs.warmUp, signal));
+        state = parseDocument(await this.decryptShared(file, deadline, options.signal));
       } catch (err) {
-        signal?.throwIfAborted();
-        return undecryptable(err);
+        options.signal?.throwIfAborted();
+        state = undecryptable(err);
       }
-    };
-    const first = await attempt();
-    return readTimedOut(first) ? attempt() : first;
+      const current = this.readFile();
+      if (!Buffer.isBuffer(current)) return current;
+      const settled = current.equals(file) && !readTimedOut(state);
+      if (settled || retried || Date.now() >= deadline) return state;
+    }
+  }
+
+  /** Decrypt `file`, joining a decrypt of the same bytes already under way. PowerShell is stopped once nobody waits. */
+  private async decryptShared(file: Buffer, deadline: number, signal: AbortSignal | undefined): Promise<Buffer> {
+    signal?.throwIfAborted();
+    let shared = this._decrypting;
+    if (shared === undefined || shared.stop.signal.aborted || !shared.file.equals(file)) {
+      const stop = new AbortController();
+      const result = dpapiTransformAsync("Unprotect", file, dpapiTimeoutsMs.warmUp, stop.signal);
+      shared = this._decrypting = { file, stop, result, waiting: 0 };
+    }
+    shared.waiting++;
+    let timer: NodeJS.Timeout | undefined, onAbort: (() => void) | undefined;
+    try {
+      const ended = new Promise<never>((_, reject) => {
+        onAbort = () => reject(signal?.reason);
+        signal?.addEventListener("abort", onAbort, { once: true });
+        if (deadline !== Infinity) {
+          const late = Object.assign(new Error("PowerShell did not answer in the caller's time"), { code: "ETIMEDOUT" });
+          timer = setTimeout(() => reject(late), deadline - Date.now());
+        }
+      });
+      return await Promise.race([shared.result, ended]);
+    } finally {
+      clearTimeout(timer);
+      if (onAbort) signal?.removeEventListener("abort", onAbort);
+      if (--shared.waiting === 0) {
+        shared.stop.abort();
+        if (this._decrypting === shared) this._decrypting = undefined;
+      }
+    }
   }
 
   /** The bytes of the credential file, or the state of a store that has none to decrypt. */
@@ -922,9 +965,10 @@ async function dpapiTransformAsync(
       // Node throws some spawn errors (EPERM, UNKNOWN: a policy or an antivirus) instead of reporting them:
       // inside the promise's executor a throw rejects it.
       output = await new Promise<string>((resolve, reject) => {
-        execFile(host, args, { env, timeout: timeoutMs, windowsHide: true, signal }, (error, stdout, stderr) =>
+        const child = execFile(host, args, { env, timeout: timeoutMs, windowsHide: true, signal }, (error, stdout, stderr) =>
           error ? reject(Object.assign(error, { stderr })) : resolve(stdout.trim()),
         );
+        child.stdin?.end(); // as the synchronous call: no input to wait for
       });
     } catch (err) {
       if (isHostStartFailure(err)) continue;

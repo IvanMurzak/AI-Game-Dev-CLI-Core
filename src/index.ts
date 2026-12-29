@@ -91,6 +91,7 @@ export type {
   MachineCredentialFamilies,
   MachineTokenFamily,
   MachineCredentialStoreState,
+  ReadStateOptions,
   CredentialCodec,
   CredentialCodecFailure,
 } from "./machine-credentials.js";
@@ -250,6 +251,7 @@ export {
 } from "./dead-family-memo.js";
 export type {
   MachineCredentialProviderOptions,
+  CredentialCallOptions,
   CredentialPlane,
   CredentialFamilyName,
   CredentialTelemetryEvent,

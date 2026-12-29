@@ -22,10 +22,12 @@ MINOR component is the breaking-capable one (caret consumers on `^0.3.0` do not 
 - `MachineCredentialProvider.getAccessToken` and `refresh` throw `MachineCredentialStoreUnreadableError` with
   `codecFailure: "timeout"` when the read timed out; it was `LoginRequiredError`, which a surface shows as signed out.
   Every other unreadable store is `LoginRequiredError` as before.
-- Both wait for PowerShell without blocking the event loop: up to 60 s, and once more after a timeout (it was one
-  blocking call of 20 s). `signal` ends the wait, and the call then rejects with the signal's reason.
-- `getOrMintProjectKey` and the regenerate call read the sign-in the same way; after a timeout their `no-login` reason
-  says to retry, not to sign in again.
+- Both wait for PowerShell without blocking the event loop: up to 60 s, and once more after a timeout, so a PowerShell
+  that never answers takes 120 s (it was one blocking call of 20 s). The new `readTimeoutMs` limits that read and
+  nothing else; `signal` ends the wait too, and the call then rejects with the signal's reason. Concurrent reads of the
+  same file share one PowerShell, and a file replaced or removed meanwhile is read again.
+- `getOrMintProjectKey` and the regenerate call read the sign-in the same way (`readTimeoutMs` too); after a timeout their
+  `no-login` reason says to retry, not to sign in again.
 - `MachineCredentialStore.writeFamily` with `replaceUnreadable` (every login commit) no longer replaces a store whose
   read timed out: the other families in it were lost. It throws `MachineCredentialStoreUnwritableError`, as for a write
   that timed out, and the same sign-in can be saved again.
@@ -34,9 +36,10 @@ MINOR component is the breaking-capable one (caret consumers on `^0.3.0` do not 
 ### Added — why a saved sign-in could not be read (minor, DEV-1240)
 
 - `codecFailure` (`CredentialCodecFailure`) on the `unreadable` state of `readState` and on
-  `MachineCredentialStoreUnreadableError`, set when the codec did not decrypt the file. A closed value, safe to report.
+  `MachineCredentialStoreUnreadableError`, set when the codec did not decrypt the file, and
+  `timeout` also when reading the file itself timed out (a network home). A closed value, safe to report.
   Also on a `LoginRequiredError` and a `no-login` project-key result that such a read caused.
-- `MachineCredentialStore.readStateAsync(signal?)`: `readState` for a surface that can wait, with the time above. Not for
+- `MachineCredentialStore.readStateAsync({ signal?, timeoutMs? })`: `readState` for a surface that can wait, as above. Not for
   use under the credential lock.
 
 ## 0.14.0 — 2026-12-27

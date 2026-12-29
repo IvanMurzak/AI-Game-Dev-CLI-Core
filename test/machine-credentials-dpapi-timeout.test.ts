@@ -14,6 +14,7 @@ import {
   LoginRequiredError,
   commitAgentLogin,
   getOrMintProjectKey,
+  identityCredentialCodec,
   dpapiCredentialCodec,
   resetPowerShellHostCache,
   type MachineCredentials,
@@ -249,6 +250,41 @@ describe.skipIf(isWindows)("a saved sign-in whose read times out (DEV-1240)", { 
     expect(await thrownBy(() => new MachineCredentialProvider(store, noRefresh).getAccessToken({ signal: controller.signal }))).toBe(reason);
   });
 
+  it("the caller's own limit ends the read as a timeout, without a second try", async () => {
+    const dir = freshDir();
+    const store = savedSignIn(fakeHost(dir, 99, 30));
+    const started = Date.now();
+    const error = await thrownBy(() => new MachineCredentialProvider(store, noRefresh).getAccessToken({ readTimeoutMs: 500 }));
+    expect(error).toMatchObject({ name: "MachineCredentialStoreUnreadableError", codecFailure: "timeout" });
+    expect(Date.now() - started).toBeLessThan(10_000); // `warmUp` alone is 15 s
+    expect(calls(dir)).toBe(1);
+  });
+
+  it("concurrent reads share one PowerShell, and one caller's abort does not end the others' wait", async () => {
+    const dir = freshDir();
+    const store = savedSignIn(fakeHost(dir, 1, 1));
+    const controller = new AbortController();
+    const aborted = thrownBy(() => store.readStateAsync({ signal: controller.signal }));
+    const others = Promise.all([store.readStateAsync(), store.readStateAsync()]);
+    controller.abort(new Error("cancelled"));
+    expect(await aborted).toMatchObject({ message: "cancelled" });
+    expect((await others).map((state) => state.status)).toEqual(["ok", "ok"]);
+    expect(calls(dir)).toBe(1);
+  });
+
+  it("a sign-in removed or replaced while PowerShell runs is not returned", async () => {
+    const signedOut = savedSignIn(fakeHost(freshDir(), 1, 1));
+    const removed = signedOut.readStateAsync();
+    fs.rmSync(signedOut.credentialsPath);
+    expect(await removed).toEqual({ status: "missing" });
+
+    resetPowerShellHostCache();
+    const switched = savedSignIn(fakeHost(freshDir(), 1, 1));
+    const replaced = switched.readStateAsync();
+    fs.writeFileSync(switched.credentialsPath, JSON.stringify({ subject: "usr_B" }));
+    expect(await replaced).toEqual({ status: "ok", credentials: { subject: "usr_B" } });
+  });
+
   it("a new sign-in never replaces a saved one whose read timed out", async () => {
     setDpapiTimeoutsForTests({ call: 1000, warmUp: 5000 });
     // The commit's calls: 1 warm-up, 2 guard read, 3 read under the lock, 4 the merge's own read.
@@ -276,5 +312,24 @@ describe.skipIf(isWindows)("a saved sign-in whose read times out (DEV-1240)", { 
     const error = await thrownBy(() => new MachineCredentialProvider(store, noRefresh).getAccessToken());
     expect(error).toBeInstanceOf(LoginRequiredError);
     expect((error as LoginRequiredError).codecFailure).toBe("other");
+  });
+});
+
+it("a credential file holding `null` is no sign-in for a project key, not an internal error", async () => {
+  const store = new MachineCredentialStore(freshDir(), identityCredentialCodec);
+  fs.writeFileSync(store.credentialsPath, "null");
+  const credentials = new MachineCredentialProvider(store, { refresh: async () => ({ ok: false, reason: "unused" }) });
+  expect(await getOrMintProjectKey({ credentials, issuer: "https://ai-game.dev", pin: "a".repeat(8), engine: "unity" }))
+    .toEqual({ kind: "no-login", reason: "not signed in" });
+});
+
+describe.runIf(isWindows)("the real DPAPI, read without blocking (DEV-1240)", { timeout: 180_000 }, () => {
+  it("reads back what the synchronous codec wrote", async () => {
+    setDpapiTimeoutsForTests(undefined);
+    const store = new MachineCredentialStore(freshDir(), dpapiCredentialCodec);
+    await store.prepareCodec(); // a cold CI runner
+    store.write(AGENT_CREDS);
+    expect(fs.readFileSync(store.credentialsPath, "utf-8")).not.toContain("agent-a");
+    expect(await store.readStateAsync()).toMatchObject({ status: "ok", credentials: AGENT_CREDS });
   });
 });

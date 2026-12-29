@@ -11,6 +11,7 @@ import {
   type MachineCredentialStore,
   type MachineCredentialStoreState,
   type MachineTokenFamily,
+  type ReadStateOptions,
 } from "./machine-credentials.js";
 import { errorMessage } from "./network-error.js";
 import { sleep } from "./process.js";
@@ -194,6 +195,18 @@ export interface MachineCredentialProviderOptions {
   persistDeadFamilyMemo?: boolean;
 }
 
+/** Options of {@link MachineCredentialProvider.getAccessToken} and {@link MachineCredentialProvider.refresh}. */
+export interface CredentialCallOptions {
+  family?: CredentialPlane;
+  /** Ends the wait for the saved sign-in and for the refresh request. */
+  signal?: AbortSignal;
+  /**
+   * Limit for reading the saved sign-in, before anything is sent ({@link ReadStateOptions.timeoutMs}); past
+   * it the call fails with the timeout error. For a caller that must not cut a refresh already sent short.
+   */
+  readTimeoutMs?: number;
+}
+
 /** Internal outcome of one family-refresh attempt. */
 type RefreshOutcome =
   | { kind: "refreshed"; family: MachineTokenFamily; document: MachineCredentials | null }
@@ -305,10 +318,10 @@ export class MachineCredentialProvider {
    * A refresh failure while the current token is still valid returns the current token.
    */
   async getAccessToken(
-    options: { family?: CredentialPlane; signal?: AbortSignal } = {},
+    options: CredentialCallOptions = {},
   ): Promise<string> {
     const plane = options.family ?? "plugin";
-    const current = await this.readOrThrowLoginRequired(options.signal);
+    const current = await this.readOrThrowLoginRequired(options);
     const resolved = current === null ? null : this.resolvePlane(current, plane);
     if (!resolved?.family.accessToken) {
       throw new LoginRequiredError("not signed in");
@@ -352,10 +365,10 @@ export class MachineCredentialProvider {
    * {@link MachineCredentialStoreUnreadableError} on an unreadable store.
    */
   async refresh(
-    options: { family?: CredentialPlane; signal?: AbortSignal } = {},
+    options: CredentialCallOptions = {},
   ): Promise<MachineCredentials> {
     const plane = options.family ?? "plugin";
-    const current = await this.readOrThrowLoginRequired(options.signal);
+    const current = await this.readOrThrowLoginRequired(options);
     const resolved = current === null ? null : this.resolvePlane(current, plane);
     if (current === null || !resolved?.family.refreshToken) {
       throw new LoginRequiredError("no refresh token");
@@ -724,10 +737,10 @@ export class MachineCredentialProvider {
    * Read for the entry points: unreadable → distinct "sign in required (store unreadable)", except a read
    * that timed out: the user is most likely signed in, so that is the store's own, retryable error.
    */
-  private async readOrThrowLoginRequired(signal: AbortSignal | undefined): Promise<MachineCredentials | null> {
+  private async readOrThrowLoginRequired({ signal, readTimeoutMs }: CredentialCallOptions): Promise<MachineCredentials | null> {
     let state: MachineCredentialStoreState;
     try {
-      state = await this._store.readStateAsync(signal);
+      state = await this._store.readStateAsync({ signal, timeoutMs: readTimeoutMs });
     } catch (err) {
       if (signal?.aborted) throw err;
       this.warnReadFailed(err);
