@@ -22,7 +22,7 @@ MINOR component is the breaking-capable one (caret consumers on `^0.3.0` do not 
 - `MachineCredentialProvider.getAccessToken` and `refresh` throw `MachineCredentialStoreUnreadableError` with
   `codecFailure: "timeout"` when the read timed out; it was `LoginRequiredError`, which a surface shows as signed out.
   Every other unreadable store is `LoginRequiredError` as before.
-- Both wait for a cold PowerShell without blocking the event loop: up to 60 s, and once more after a timeout (it was one
+- Both wait for PowerShell without blocking the event loop: up to 60 s, and once more after a timeout (it was one
   blocking call of 20 s). `signal` ends the wait, and the call then rejects with the signal's reason.
 - `getOrMintProjectKey` and the regenerate call read the sign-in the same way; after a timeout their `no-login` reason
   says to retry, not to sign in again.
@@ -35,6 +35,7 @@ MINOR component is the breaking-capable one (caret consumers on `^0.3.0` do not 
 
 - `codecFailure` (`CredentialCodecFailure`) on the `unreadable` state of `readState` and on
   `MachineCredentialStoreUnreadableError`, set when the codec did not decrypt the file. A closed value, safe to report.
+  Also on a `LoginRequiredError` and a `no-login` project-key result that such a read caused.
 - `MachineCredentialStore.readStateAsync(signal?)`: `readState` for a surface that can wait, with the time above. Not for
   use under the credential lock.
 

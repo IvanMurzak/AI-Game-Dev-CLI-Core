@@ -6,6 +6,7 @@ import {
   effectiveFamilies,
   readTimedOut,
   unreadableError,
+  type CredentialCodecFailure,
   type MachineCredentials,
   type MachineCredentialStore,
   type MachineCredentialStoreState,
@@ -70,9 +71,13 @@ import {
  * into the user-facing `login required` message.
  */
 export class LoginRequiredError extends Error {
-  constructor(reason?: string) {
+  /** Why the saved sign-in could not be decrypted, when that is the cause: safe to report. Never `timeout`. */
+  readonly codecFailure?: CredentialCodecFailure;
+
+  constructor(reason?: string, codecFailure?: CredentialCodecFailure) {
     super(reason && reason.trim() ? `login required: ${reason}` : "login required");
     this.name = "LoginRequiredError";
+    if (codecFailure !== undefined) this.codecFailure = codecFailure;
   }
 }
 
@@ -295,7 +300,7 @@ export class MachineCredentialProvider {
    * the lock stayed contended (retry later — NOT a sign-in problem); and
    * {@link MachineCredentialStoreUnreadableError} when the token is expired and the store turned
    * unreadable under the lock, or when the first read timed out (`codecFailure: "timeout"`: retry later
-   * — NOT a sign-in problem either). The file is never touched. That first read waits for a cold
+   * — NOT a sign-in problem either). The file is never touched. That first read waits for
    * PowerShell without blocking ({@link MachineCredentialStore.readStateAsync}); `signal` ends the wait.
    * A refresh failure while the current token is still valid returns the current token.
    */
@@ -732,7 +737,7 @@ export class MachineCredentialProvider {
       // 04 §1: a distinct signed-out state; the file is NEVER deleted or overwritten here.
       this._onWarning(`Machine credential store is unreadable: ${state.reason}`);
       if (readTimedOut(state)) throw unreadableError(state);
-      throw new LoginRequiredError(`machine credential store unreadable (${state.reason})`);
+      throw new LoginRequiredError(`machine credential store unreadable (${state.reason})`, state.codecFailure);
     }
     return state.status === "ok" ? state.credentials : null;
   }

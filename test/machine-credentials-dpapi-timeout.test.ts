@@ -47,11 +47,11 @@ function freshDir(): string {
 }
 
 /**
- * A stand-in PowerShell host. The first `coldRuns` invocations sleep `coldSeconds` before answering
- * (a cold start); later ones answer at once. Every invocation appends a line to `<dir>/calls` FIRST,
+ * A stand-in PowerShell host. `coldRuns` invocations, the first ones unless `firstCold` says otherwise,
+ * sleep `coldSeconds` before answering (a cold start); the others answer at once. Every invocation appends a line to `<dir>/calls` FIRST,
  * so a run that is killed mid-sleep is still counted.
  */
-function fakeHost(dir: string, coldRuns: number, coldSeconds: number): string {
+function fakeHost(dir: string, coldRuns: number, coldSeconds: number, firstCold = 1): string {
   const host = path.join(dir, "fake-powershell.sh");
   fs.writeFileSync(
     host,
@@ -60,7 +60,7 @@ function fakeHost(dir: string, coldRuns: number, coldSeconds: number): string {
       `echo run >> "${dir}/calls"`,
       `n=$(wc -l < "${dir}/calls")`,
       // sleep's stdio goes to /dev/null so a timeout kill of the shell closes the pipe at once.
-      `if [ "$n" -le ${coldRuns} ]; then sleep ${coldSeconds} >/dev/null 2>&1; fi`,
+      `if [ "$n" -ge ${firstCold} ] && [ "$n" -lt ${firstCold + coldRuns} ]; then sleep ${coldSeconds} >/dev/null 2>&1; fi`,
       'printf "%s" "$AIGD_DPAPI_IN"',
       "",
     ].join("\n"),
@@ -203,8 +203,9 @@ describe.skipIf(isWindows)("a saved sign-in whose read times out (DEV-1240)", { 
   };
 
   it("a start slower than the synchronous budget is waited for, without blocking the event loop", async () => {
+    setDpapiTimeoutsForTests({ call: 300, warmUp: 15_000 });
     const dir = freshDir();
-    const store = savedSignIn(fakeHost(dir, 1, 3)); // 3 s: over `call` (1.5 s), under `warmUp`
+    const store = savedSignIn(fakeHost(dir, 1, 1)); // 1 s: over `call`, under `warmUp`
     let ticks = 0;
     const timer = setInterval(() => { ticks++; }, 50);
     try {
@@ -212,7 +213,7 @@ describe.skipIf(isWindows)("a saved sign-in whose read times out (DEV-1240)", { 
     } finally {
       clearInterval(timer);
     }
-    expect(ticks).toBeGreaterThan(20);
+    expect(ticks).toBeGreaterThan(5);
     expect(calls(dir)).toBe(1);
   });
 
@@ -236,7 +237,7 @@ describe.skipIf(isWindows)("a saved sign-in whose read times out (DEV-1240)", { 
       expect((error as MachineCredentialStoreUnreadableError).codecFailure).toBe("timeout");
     }
     expect(await getOrMintProjectKey({ credentials: provider, issuer: "https://ai-game.dev", pin: "a".repeat(8), engine: "unity" }))
-      .toEqual({ kind: "no-login", reason: STORED_SIGN_IN_READ_TIMEOUT_REASON });
+      .toEqual({ kind: "no-login", reason: STORED_SIGN_IN_READ_TIMEOUT_REASON, codecFailure: "timeout" });
     expect(fs.readFileSync(store.credentialsPath, "utf-8")).toBe(DOCUMENT);
   });
 
@@ -248,22 +249,11 @@ describe.skipIf(isWindows)("a saved sign-in whose read times out (DEV-1240)", { 
     expect(await thrownBy(() => new MachineCredentialProvider(store, noRefresh).getAccessToken({ signal: controller.signal }))).toBe(reason);
   });
 
-  /** A host that answers at once, except its call number `slow`. */
-  function hostWithOneSlowCall(dir: string, slow: number): string {
-    const host = path.join(dir, "one-slow-powershell.sh");
-    fs.writeFileSync(
-      host,
-      `#!/bin/sh\necho run >> "${dir}/calls"\nif [ "$(wc -l < "${dir}/calls")" -eq ${slow} ]; then sleep 20 >/dev/null 2>&1; fi\nprintf "%s" "$AIGD_DPAPI_IN"\n`,
-      { mode: 0o755 },
-    );
-    return host;
-  }
-
   it("a new sign-in never replaces a saved one whose read timed out", async () => {
     setDpapiTimeoutsForTests({ call: 1000, warmUp: 5000 });
     // The commit's calls: 1 warm-up, 2 guard read, 3 read under the lock, 4 the merge's own read.
     const dir = freshDir();
-    const store = savedSignIn(hostWithOneSlowCall(dir, 4));
+    const store = savedSignIn(fakeHost(dir, 1, 20, 4));
     const commit = () => commitAgentLogin({ store, exchangeClient: exchangeDown, clientId: "agd_client_x", credentials: AGENT_CREDS });
 
     const error = await thrownBy(commit);
@@ -283,5 +273,8 @@ describe.skipIf(isWindows)("a saved sign-in whose read times out (DEV-1240)", { 
     const store = savedSignIn(host);
     expect(store.readState()).toMatchObject({ status: "unreadable", codecFailure: "other" });
     expect(await store.readStateAsync()).toMatchObject({ status: "unreadable", codecFailure: "other" });
+    const error = await thrownBy(() => new MachineCredentialProvider(store, noRefresh).getAccessToken());
+    expect(error).toBeInstanceOf(LoginRequiredError);
+    expect((error as LoginRequiredError).codecFailure).toBe("other");
   });
 });

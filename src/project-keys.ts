@@ -3,7 +3,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 
 import { writeFileAtomicSync } from "./atomic-file.js";
-import type { MachineCredentialProvider } from "./credential-provider.js";
+import type { LoginRequiredError, MachineCredentialProvider } from "./credential-provider.js";
 import { DEFAULT_CLOUD_BASE_URL } from "./enroll.js";
 import {
   DPAPI_HOST_REMEDY,
@@ -12,6 +12,7 @@ import {
   effectiveFamilies,
   readTimedOut,
   type CredentialCodec,
+  type CredentialCodecFailure,
 } from "./machine-credentials.js";
 import { errorMessage } from "./network-error.js";
 import { decodeJwtSubject } from "./oauth-device-flow.js";
@@ -507,7 +508,8 @@ export type ProjectKeyResult =
        */
       previousKey?: string;
     }
-  | { kind: "no-login"; reason: string }
+  /** `codecFailure`: there is a saved sign-in, but it could not be read; `timeout` means retry, not sign in again. */
+  | { kind: "no-login"; reason: string; codecFailure?: CredentialCodecFailure }
   | { kind: "error"; reason: string };
 
 /** Get-or-mint a project key for `(issuer, pin)` per contract §6. Never throws. */
@@ -545,7 +547,7 @@ async function resolveProjectKey(options: GetOrMintProjectKeyOptions, forceMint:
     try {
       accessToken = await options.credentials.getAccessToken({ family: "plugin" });
     } catch (err) {
-      return { kind: "no-login", reason: err instanceof Error ? err.message : String(err) };
+      return noLogin(err instanceof Error ? err.message : String(err), (err as LoginRequiredError).codecFailure);
     }
     const request: ProjectKeyMintRequest = {
       issuer: options.issuer,
@@ -629,7 +631,13 @@ async function resolveProjectKey(options: GetOrMintProjectKeyOptions, forceMint:
   }
 }
 
-type LoginState = { kind: "ok"; sub: string | undefined } | { kind: "no-login"; reason: string };
+const noLogin = (reason: string, codecFailure?: CredentialCodecFailure): Extract<ProjectKeyResult, { kind: "no-login" }> => ({
+  kind: "no-login",
+  reason,
+  ...(codecFailure !== undefined ? { codecFailure } : {}),
+});
+
+type LoginState = { kind: "ok"; sub: string | undefined } | Extract<ProjectKeyResult, { kind: "no-login" }>;
 
 /**
  * The signed-in account for `issuer`, from ONE read of the machine store. The credential must have
@@ -640,9 +648,8 @@ type LoginState = { kind: "ok"; sub: string | undefined } | { kind: "no-login"; 
 async function currentLogin(credentials: MachineCredentialProvider, issuer: string): Promise<LoginState> {
   const state = await credentials.store.readStateAsync();
   if (state.status === "unreadable") {
-    // A read that timed out says "retry": the user is most likely signed in.
     const reason = readTimedOut(state) ? state.reason : "the machine credential store is unreadable — sign in again";
-    return { kind: "no-login", reason };
+    return noLogin(reason, state.codecFailure);
   }
   if (state.status === "missing") return { kind: "no-login", reason: "not signed in" };
   const document = state.credentials;

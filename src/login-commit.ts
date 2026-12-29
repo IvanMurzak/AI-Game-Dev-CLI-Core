@@ -428,7 +428,7 @@ export async function commitFamilyUnderHold(params: FamilyCommitParams): Promise
         ...(stored ? { replaced: stored } : {}),
       };
     }
-    if (state?.status === "unreadable" && readTimedOut(state)) {
+    if (readTimedOut(state)) {
       throw new MachineCredentialStoreUnwritableError(CODEC_ENCRYPT_FAILURE_REASON, state.cause);
     }
     // Plain path: a mismatch appearing since the lock-free evaluation voids the premise.
