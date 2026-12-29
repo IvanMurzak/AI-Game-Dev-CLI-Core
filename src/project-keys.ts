@@ -3,14 +3,16 @@ import * as os from "node:os";
 import * as path from "node:path";
 
 import { writeFileAtomicSync } from "./atomic-file.js";
-import type { MachineCredentialProvider } from "./credential-provider.js";
+import type { LoginRequiredError, MachineCredentialProvider } from "./credential-provider.js";
 import { DEFAULT_CLOUD_BASE_URL } from "./enroll.js";
 import {
   DPAPI_HOST_REMEDY,
   MACHINE_STORE_DIR_NAME,
   defaultCredentialCodec,
   effectiveFamilies,
+  readTimedOut,
   type CredentialCodec,
+  type CredentialCodecFailure,
 } from "./machine-credentials.js";
 import { errorMessage } from "./network-error.js";
 import { decodeJwtSubject } from "./oauth-device-flow.js";
@@ -461,6 +463,8 @@ async function readJson(response: Response): Promise<Record<string, unknown> | n
 
 /** Inputs to {@link getOrMintProjectKey} / {@link regenerateProjectKey}. */
 export interface GetOrMintProjectKeyOptions {
+  /** Limit for each read of the saved sign-in (there are two), as in `CredentialCallOptions`. */
+  readTimeoutMs?: number;
   /** The v2 routing pin (8 hex). */
   pin: string;
   /** The engine the key is for. */
@@ -506,7 +510,8 @@ export type ProjectKeyResult =
        */
       previousKey?: string;
     }
-  | { kind: "no-login"; reason: string }
+  /** `codecFailure`: there is a saved sign-in, but it could not be read; `timeout` means retry, not sign in again. */
+  | { kind: "no-login"; reason: string; codecFailure?: CredentialCodecFailure }
   | { kind: "error"; reason: string };
 
 /** Get-or-mint a project key for `(issuer, pin)` per contract §6. Never throws. */
@@ -525,7 +530,7 @@ async function resolveProjectKey(options: GetOrMintProjectKeyOptions, forceMint:
     const store = options.store ?? new ProjectKeyStore(options.credentials.store.baseDirectory);
     const transport = options.transport ?? new HttpProjectKeyTransport();
 
-    const login = currentLogin(options.credentials, options.issuer);
+    const login = await currentLogin(options.credentials, options.issuer, options.readTimeoutMs);
     if (login.kind === "no-login") return login;
 
     // Reuse needs only the account identity + the key's own validity — never the access token, so
@@ -542,9 +547,9 @@ async function resolveProjectKey(options: GetOrMintProjectKeyOptions, forceMint:
 
     let accessToken: string;
     try {
-      accessToken = await options.credentials.getAccessToken({ family: "plugin" });
+      accessToken = await options.credentials.getAccessToken({ family: "plugin", readTimeoutMs: options.readTimeoutMs });
     } catch (err) {
-      return { kind: "no-login", reason: err instanceof Error ? err.message : String(err) };
+      return noLogin(err instanceof Error ? err.message : String(err), (err as LoginRequiredError).codecFailure);
     }
     const request: ProjectKeyMintRequest = {
       issuer: options.issuer,
@@ -628,7 +633,13 @@ async function resolveProjectKey(options: GetOrMintProjectKeyOptions, forceMint:
   }
 }
 
-type LoginState = { kind: "ok"; sub: string | undefined } | { kind: "no-login"; reason: string };
+const noLogin = (reason: string, codecFailure?: CredentialCodecFailure): Extract<ProjectKeyResult, { kind: "no-login" }> => ({
+  kind: "no-login",
+  reason,
+  ...(codecFailure !== undefined ? { codecFailure } : {}),
+});
+
+type LoginState = { kind: "ok"; sub: string | undefined } | Extract<ProjectKeyResult, { kind: "no-login" }>;
 
 /**
  * The signed-in account for `issuer`, from ONE read of the machine store. The credential must have
@@ -636,14 +647,15 @@ type LoginState = { kind: "ok"; sub: string | undefined } | { kind: "no-login"; 
  * another server's access token here would leak it, so a mismatch is `no-login`. The account `sub`
  * is the stored `subject`, else the `sub` claim of the agent/plugin/legacy access token.
  */
-function currentLogin(credentials: MachineCredentialProvider, issuer: string): LoginState {
-  let document;
-  try {
-    document = credentials.store.read();
-  } catch {
-    return { kind: "no-login", reason: "the machine credential store is unreadable — sign in again" };
+async function currentLogin(credentials: MachineCredentialProvider, issuer: string, timeoutMs: number | undefined): Promise<LoginState> {
+  const state = await credentials.store.readStateAsync({ timeoutMs });
+  if (state.status === "unreadable") {
+    const reason = readTimedOut(state) ? state.reason : "the machine credential store is unreadable — sign in again";
+    return noLogin(reason, state.codecFailure);
   }
-  if (!document) return { kind: "no-login", reason: "not signed in" };
+  // A document of `null` parses, and holds no sign-in.
+  if (state.status === "missing" || !state.credentials) return { kind: "no-login", reason: "not signed in" };
+  const document = state.credentials;
   const target = typeof document.serverTarget === "string" && document.serverTarget ? document.serverTarget : DEFAULT_CLOUD_BASE_URL;
   const origin = issuerOrigin(issuer);
   const targetOrigin = safeOrigin(target);

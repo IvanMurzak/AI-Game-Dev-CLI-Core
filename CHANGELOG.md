@@ -17,6 +17,31 @@ MINOR component is the breaking-capable one (caret consumers on `^0.3.0` do not 
 - `mcpReadinessProbe` counts a 451 as an answering server, like 401 and 403: a session starts no second editor and does not
   wait out its timeout; the call reports the refusal.
 
+### Fixed — a saved sign-in that PowerShell did not decrypt in time is no longer taken for "signed out" (minor, DEV-1240)
+
+- `MachineCredentialProvider.getAccessToken` and `refresh` throw `MachineCredentialStoreUnreadableError` with
+  `codecFailure: "timeout"` when the read timed out; it was `LoginRequiredError`, which a surface shows as signed out.
+  Every other unreadable store is `LoginRequiredError` as before.
+- Both wait for PowerShell without blocking the event loop: up to 60 s, and once more after a timeout, so a PowerShell
+  that never answers takes 120 s (it was one blocking call of 20 s). The new `readTimeoutMs` limits that read and
+  nothing else; `signal` ends the wait too, and the call then rejects with the signal's reason. Concurrent reads of the
+  same file share one PowerShell, and a file replaced or removed meanwhile is read again.
+- `getOrMintProjectKey` and the regenerate call read the sign-in the same way (`readTimeoutMs` too); after a timeout their
+  `no-login` reason says to retry, not to sign in again.
+- `MachineCredentialStore.writeFamily` with `replaceUnreadable` (every login commit) no longer replaces a store whose
+  read timed out: the other families in it were lost. It throws `MachineCredentialStoreUnwritableError`, as for a write
+  that timed out, and the same sign-in can be saved again.
+- A PowerShell that ends without an error and without output reads as `unreadable`; it was `missing`, i.e. never signed in.
+
+### Added — why a saved sign-in could not be read (minor, DEV-1240)
+
+- `codecFailure` (`CredentialCodecFailure`) on the `unreadable` state of `readState` and on
+  `MachineCredentialStoreUnreadableError`, set when the codec did not decrypt the file, and
+  `timeout` also when reading the file itself timed out (a network home). A closed value, safe to report.
+  Also on a `LoginRequiredError` and a `no-login` project-key result that such a read caused.
+- `MachineCredentialStore.readStateAsync({ signal?, timeoutMs? })`: `readState` for a surface that can wait, as above. Not for
+  use under the credential lock.
+
 ## 0.14.0 — 2026-12-27
 
 ### Changed — an answer that `fetch` stopped waiting for is a `timeout` (minor, DEV-1074)

@@ -7,6 +7,7 @@ import {
   credentialCodecFailure,
   documentSchemaVersion,
   effectiveFamilies,
+  readTimedOut,
   type CredentialCodecFailure,
   type MachineCredentials,
   type MachineCredentialStore,
@@ -339,10 +340,6 @@ function safeReadState(store: MachineCredentialStore): StoreRead {
     return null;
   }
 }
-
-/** The codec did not answer in time: nothing is known about the document, not even that it is damaged. */
-const readTimedOut = (state: StoreRead): state is Extract<StoreRead, { status: "unreadable" }> =>
-  state?.status === "unreadable" && credentialCodecFailure(state.cause) === "timeout";
 
 /**
  * Why a commit path aborted without writing (review fix B2):
