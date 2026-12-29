@@ -17,6 +17,8 @@ MINOR component is the breaking-capable one (caret consumers on `^0.3.0` do not 
 - `mcpReadinessProbe` counts a 451 as an answering server, like 401 and 403: a session starts no second editor and does not
   wait out its timeout; the call reports the refusal.
 
+## 0.14.0 — 2026-12-27
+
 ### Changed — an answer that `fetch` stopped waiting for is a `timeout` (minor, DEV-1074)
 
 - `networkFailureReason` returns the new `NetworkFailureReason` value `timeout` for `UND_ERR_HEADERS_TIMEOUT` and
