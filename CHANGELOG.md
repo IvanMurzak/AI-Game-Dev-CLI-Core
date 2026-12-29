@@ -9,6 +9,14 @@ MINOR component is the breaking-capable one (caret consumers on `^0.3.0` do not 
 
 ## Unreleased
 
+### Added — a refusal until the new Terms are accepted has its own code and exit 4 (minor, DEV-1210)
+
+- `ExitCode.LegalAcceptanceRequired` (4) and the `ToolFailureCode` `LEGAL_ACCEPTANCE_REQUIRED`: `classifyHttpFailure` and
+  `classifyToolFailure` return them for an HTTP 451 whose server text contains `LEGAL_ACCEPTANCE_REQUIRED` (it was `USAGE`,
+  exit 2). Any other 451 is as before. A `Record<ToolFailureCode, …>` in a consumer needs the new key.
+- `mcpReadinessProbe` counts a 451 as an answering server, like 401 and 403: a session starts no second editor and does not
+  wait out its timeout; the call reports the refusal.
+
 ### Changed — an answer that `fetch` stopped waiting for is a `timeout` (minor, DEV-1074)
 
 - `networkFailureReason` returns the new `NetworkFailureReason` value `timeout` for `UND_ERR_HEADERS_TIMEOUT` and

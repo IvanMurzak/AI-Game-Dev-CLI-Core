@@ -38,12 +38,16 @@ export async function probeMcpServer(
   }
 }
 
+/** The server answered and refuses the caller: waiting, or another editor, does not change that. */
+const REFUSED: ReadonlySet<number | undefined> = new Set([401, 403, 451]);
+
 /**
  * The standard readiness probe for an editor session: ping every URL at once and resolve the first
- * that answers (the others are aborted), or undefined when none does. A 401/403 counts as an
- * answer: the server (so the editor) is up, and the tool call will report the auth problem —
- * treating it as "down" would start a second editor or wait out the whole ready timeout. Pass only
- * the project's LOCAL server URLs: a cloud relay answers whether or not this editor runs.
+ * that answers (the others are aborted), or undefined when none does. A 401/403/451 counts as
+ * an answer: the server (so the editor) is up, and the tool call will report the refusal (the
+ * sign-in, or Terms to accept) — treating it as "down" would start a second editor or wait out the
+ * whole ready timeout. Pass only the project's LOCAL server URLs: a cloud relay answers whether or
+ * not this editor runs.
  */
 export function mcpReadinessProbe(options: {
   urls: readonly string[];
@@ -58,7 +62,7 @@ export function mcpReadinessProbe(options: {
       return await Promise.any(
         options.urls.map(async (url) => {
           const result = await probeMcpServer(url, { ...options, timeoutMs, signal: losers.signal });
-          if (!result.ok && result.status !== 401 && result.status !== 403) throw new Error(result.reason);
+          if (!result.ok && !REFUSED.has(result.status)) throw new Error(result.reason);
           return url;
         }),
       );

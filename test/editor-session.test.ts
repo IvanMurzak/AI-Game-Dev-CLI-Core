@@ -501,7 +501,7 @@ describe("mcpReadinessProbe", () => {
     expect(await mcpReadinessProbe({ urls: [], fetchImpl })()).toBeUndefined();
   });
 
-  it("counts 401/403 as an answering server, other errors as down; joins the ping path once", async () => {
+  it("counts 401/403/451 as an answering server, other errors as down; joins the ping path once", async () => {
     const seen: string[] = [];
     const statusFor = (status: number) =>
       (async (input: string | URL | Request) => {
@@ -511,6 +511,7 @@ describe("mcpReadinessProbe", () => {
     expect(await mcpReadinessProbe({ urls: ["http://h:1/"], fetchImpl: statusFor(401) })()).toBe("http://h:1/");
     expect(seen).toEqual([`http://h:1${MCP_PING_PATH}`]);
     expect(await mcpReadinessProbe({ urls: ["http://h:1"], fetchImpl: statusFor(403) })()).toBe("http://h:1");
+    expect(await mcpReadinessProbe({ urls: ["http://h:1"], fetchImpl: statusFor(451) })()).toBe("http://h:1");
     expect(await mcpReadinessProbe({ urls: ["http://h:1"], fetchImpl: statusFor(503) })()).toBeUndefined();
   });
 });
