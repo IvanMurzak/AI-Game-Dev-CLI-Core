@@ -883,7 +883,7 @@ export class MachineCredentialProvider {
       // Same lock hold (c1 review A1): the read-modify-write cycle is entirely inside the lock.
       // For `legacy` this rewrites a v1 document as v2 `families.legacy` (+ mirror while it is
       // the sole plugin-plane credential) — §3.7 / F11.1.
-      const written = this._store.writeFamily(name, rotated, { state });
+      const written = await this._store.writeRenewedFamily(name, rotated, state, this._lock);
       return { kind: "refreshed", family: rotated, document: written };
     } catch (err) {
       this._store.keepRenewal(state, name, rotated); // saved again once the lock is released

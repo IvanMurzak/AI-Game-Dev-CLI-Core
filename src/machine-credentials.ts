@@ -858,6 +858,48 @@ export class MachineCredentialStore {
     return document;
   }
 
+  /**
+   * @internal {@link writeFamily} for a renewed `family`, without blocking the event loop while PowerShell encrypts, for
+   * at most the 20 s of the synchronous call. Call it in the hold of `lock` in which `state` was read. Throws when the file is
+   * no longer the one `state` was read from: {@link keepRenewal} and {@link saveRenewal} then merge the two.
+   *
+   * The old refresh token is spent by now, so a `process.exit` meanwhile does not lose the new one: the exit
+   * waits for a synchronous save, for the time that is left, and releases the lock.
+   */
+  async writeRenewedFamily(
+    name: "agent" | "plugin" | "legacy",
+    family: MachineTokenFamily,
+    state: MachineCredentialStoreState,
+    lock: MachineCredentialLock,
+  ): Promise<MachineCredentials> {
+    if (this._codec !== dpapiCredentialCodec || state.status !== "ok") return this.writeFamily(name, family, { state });
+    const file = fileOfState.get(state);
+    const document = withFamily(state.credentials, name, family);
+    const plaintext = serialize(document);
+    const timeoutMs = dpapiCallTimeoutMs();
+    const deadline = Date.now() + timeoutMs;
+    const replaceFile = (bytes: Buffer): void => {
+      if (!this.fileIs(file)) throw new Error("the credential file changed while the renewed sign-in was encrypted");
+      writeFileAtomicSync(this.credentialsPath, bytes);
+    };
+    const saveOnExit = (): void => {
+      try {
+        replaceFile(dpapiTransform("Protect", plaintext, Math.max(1, deadline - Date.now())));
+      } catch {
+        // nothing is left to retry it, and the file is untouched
+      }
+      lock.release();
+    };
+    process.once("exit", saveOnExit);
+    try {
+      replaceFile(await this.encryptAsync(plaintext, timeoutMs));
+    } finally {
+      process.removeListener("exit", saveOnExit);
+    }
+    unsavedRenewals.delete(this.renewalKey);
+    return document;
+  }
+
   /** Delete the stored credentials (explicit sign-out only). No-op when none exist. */
   delete(): void {
     if (fs.existsSync(this.credentialsPath)) {
@@ -1047,7 +1089,7 @@ export function isHostStartFailure(err: unknown): boolean {
 
 /**
  * Time budgets (ms) for the DPAPI PowerShell codec: `call` for every synchronous round trip and every
- * read under the credential lock, `warmUp` for the ASYNCHRONOUS warm-up a login commit runs before it takes
+ * read or renewal write under the credential lock, `warmUp` for the ASYNCHRONOUS warm-up a login commit runs before it takes
  * that lock (tried once more, within the `call` budget, when that may help: `prepareCodec`). A read that can wait (`readStateAsync`) has the
  * `warmUp` budget twice.
  *
@@ -1076,7 +1118,7 @@ export function setDpapiTimeoutsForTests(timeoutsMs: typeof DPAPI_TIMEOUTS_MS | 
   dpapiTimeoutsMs = timeoutsMs ?? DPAPI_TIMEOUTS_MS;
 }
 
-/** @internal The budget of one synchronous codec call, and of one read under the credential lock. */
+/** @internal The budget of one synchronous codec call, and of one read or renewal write under the credential lock. */
 export const dpapiCallTimeoutMs = (): number => dpapiTimeoutsMs.call;
 
 /**
@@ -1208,7 +1250,7 @@ const hostUnavailable = (tried: readonly string[]): PowerShellHostUnavailableErr
  * start failure, so it is re-thrown immediately instead of walking to the next candidate; the store
  * maps it to the structured `"unreadable"` (read) / `"unwritable"` (write) outcome (04 §1/§4).
  */
-function dpapiTransform(action: "Protect" | "Unprotect", input: Buffer): Buffer {
+function dpapiTransform(action: "Protect" | "Unprotect", input: Buffer, timeoutMs = dpapiTimeoutsMs.call): Buffer {
   const { args, env } = dpapiInvocation(action, input);
   const resolution = resolvePowerShellHosts();
   const attempts = orderedHosts(resolution);
@@ -1222,7 +1264,7 @@ function dpapiTransform(action: "Protect" | "Unprotect", input: Buffer): Buffer 
         // Capture stderr instead of inheriting it (execFileSync's default): a refused blob would
         // otherwise print PowerShell's raw exception into the CLI's own stderr.
         stdio: ["ignore", "pipe", "pipe"],
-        timeout: dpapiTimeoutsMs.call,
+        timeout: timeoutMs,
         windowsHide: true,
       });
     } catch (err) {
