@@ -611,7 +611,7 @@ export class MachineCredentialStore {
 
   /**
    * @internal Remember a renewed `family` whose write failed, for {@link saveRenewal}. Call it in the
-   * lock hold of the renewal; `state` is what {@link readState} returned in that hold.
+   * lock hold of the renewal; `state` is what a read in that hold returned.
    */
   keepRenewal(state: MachineCredentialStoreState, name: string, family: MachineTokenFamily): void {
     if (state.status !== "ok") return;
@@ -693,8 +693,10 @@ export class MachineCredentialStore {
    * {@link dpapiCallTimeoutMs}: the default wait outlasts `LOCK_STALE_MS`.
    *
    * A file replaced or removed during the wait is read again, so an account that signed out meanwhile
-   * is not returned. Concurrent reads of the same file share one PowerShell. `known`, an earlier state of
-   * this store, saves PowerShell while the file is still the one it was read from.
+   * is not returned. Concurrent reads of the same file share one PowerShell.
+   *
+   * `known` is what an earlier read of this store returned: a file that has not changed since is not
+   * decrypted again.
    */
   async readStateAsync(options: ReadStateOptions = {}, known?: MachineCredentialStoreState): Promise<MachineCredentialStoreState> {
     if (this._codec !== dpapiCredentialCodec) return this.readState();
@@ -827,7 +829,7 @@ export class MachineCredentialStore {
    * its other families would be lost. It throws {@link MachineCredentialStoreUnwritableError}, so
    * the login can be saved again.
    *
-   * `options.state` saves the second decrypt: what {@link readState} returned in the SAME lock hold. It is
+   * `options.state` saves the second decrypt: what a read in the SAME lock hold returned. It is
    * used only while the file is still the one it was read from.
    */
   writeFamily(
@@ -1038,9 +1040,9 @@ export function isHostStartFailure(err: unknown): boolean {
 }
 
 /**
- * Time budgets (ms) for the DPAPI PowerShell codec: every synchronous round trip, and the
- * ASYNCHRONOUS warm-up a login commit runs before it takes the credential lock (tried once more, within
- * the `call` budget, when that may help: `prepareCodec`). A read that can wait (`readStateAsync`) has the
+ * Time budgets (ms) for the DPAPI PowerShell codec: `call` for every synchronous round trip and every
+ * read under the credential lock, `warmUp` for the ASYNCHRONOUS warm-up a login commit runs before it takes
+ * that lock (tried once more, within the `call` budget, when that may help: `prepareCodec`). A read that can wait (`readStateAsync`) has the
  * `warmUp` budget twice.
  *
  * Why a warm-up (GlitchTip desktop #1260): a warm round trip costs 165–365 ms, but a COLD Windows
@@ -1068,7 +1070,7 @@ export function setDpapiTimeoutsForTests(timeoutsMs: typeof DPAPI_TIMEOUTS_MS | 
   dpapiTimeoutsMs = timeoutsMs ?? DPAPI_TIMEOUTS_MS;
 }
 
-/** @internal The budget of one synchronous codec call. */
+/** @internal The budget of one synchronous codec call, and of one read under the credential lock. */
 export const dpapiCallTimeoutMs = (): number => dpapiTimeoutsMs.call;
 
 /**

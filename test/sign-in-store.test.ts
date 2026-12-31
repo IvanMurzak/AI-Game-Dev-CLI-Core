@@ -8,8 +8,11 @@ import {
   MachineCredentialStoreUnreadableError,
   MachineCredentialStoreUnwritableError,
   STORED_SIGN_IN_READ_TIMEOUT_REASON,
+  SIGN_IN_READ_TIMEOUT_MESSAGE,
+  isSignInReadTimeout,
+  savedSignInStatus,
+  signInError,
 } from '../src/index.js';
-import { SIGN_IN_READ_TIMEOUT_MESSAGE, isSignInReadTimeout, savedSignInStatus, signInError } from '../src/index.js';
 
 let dir: string;
 beforeEach(() => { dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sign-in-store-')); });

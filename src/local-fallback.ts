@@ -1,5 +1,6 @@
 import * as fs from "node:fs";
 
+import { isErrno } from "./atomic-file.js";
 import { MachineCredentialStore, type MachineCredentialStoreState } from "./machine-credentials.js";
 
 /**
@@ -39,7 +40,7 @@ export function savedSignInStatus(store: MachineCredentialStore = new MachineCre
   try {
     return fs.statSync(store.credentialsPath).size > 0 ? "ok" : "missing";
   } catch (err) {
-    return ["ENOENT", "ENOTDIR"].includes((err as NodeJS.ErrnoException).code ?? "") ? "missing" : "unreadable";
+    return isErrno(err, "ENOENT") || isErrno(err, "ENOTDIR") ? "missing" : "unreadable";
   }
 }
 

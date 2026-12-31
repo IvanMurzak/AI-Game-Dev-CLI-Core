@@ -288,8 +288,7 @@ class SignInReads {
     const limit = Math.max(0, Math.min(limitMs, this._timeLeftMs));
     const startedAt = Date.now();
     try {
-      const timeoutMs = limit === Infinity ? undefined : limit;
-      return (this._known = await this._store.readStateAsync({ signal: this.signal, timeoutMs }, this._known));
+      return (this._known = await this._store.readStateAsync({ signal: this.signal, timeoutMs: limit }, this._known));
     } finally {
       this._timeLeftMs -= Date.now() - startedAt;
     }
@@ -401,9 +400,10 @@ export class MachineCredentialProvider {
    * is dead / the refresh failed; {@link CredentialLockBusyError} when the token is expired and
    * the lock stayed contended (retry later — NOT a sign-in problem); and
    * {@link MachineCredentialStoreUnreadableError} when the token is expired and the store turned
-   * unreadable under the lock, or when the first read timed out (`codecFailure: "timeout"`: retry later
-   * — NOT a sign-in problem either). The file is never touched. That first read waits for
-   * PowerShell without blocking ({@link MachineCredentialStore.readStateAsync}); `signal` ends the wait.
+   * unreadable under the lock, or when a read timed out (`codecFailure: "timeout"`: retry later
+   * — NOT a sign-in problem either). The file is never touched. Every read waits for
+   * PowerShell without blocking ({@link MachineCredentialStore.readStateAsync}); `signal` ends the wait,
+   * and the call then rejects with the signal's reason.
    * A refresh failure while the current token is still valid returns the current token.
    */
   async getAccessToken(
@@ -452,7 +452,8 @@ export class MachineCredentialProvider {
    * never the stale token still on disk. Throws
    * {@link LoginRequiredError} when refresh is impossible or the family is dead (expiry /
    * family-revoke), {@link CredentialLockBusyError} on a contended lock (retry later), and
-   * {@link MachineCredentialStoreUnreadableError} on an unreadable store.
+   * {@link MachineCredentialStoreUnreadableError} on an unreadable store or, as {@link getAccessToken},
+   * a read that timed out.
    */
   async refresh(
     options: CredentialCallOptions = {},

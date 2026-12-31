@@ -1,4 +1,5 @@
 import {
+  DPAPI_HOST_REMEDY,
   MachineCredentialStoreUnwritableError,
   type CredentialCodecFailure,
 } from "./machine-credentials.js";
@@ -37,9 +38,7 @@ export function isSignInReadTimeout(failure: unknown): boolean {
 }
 
 const NOT_SAVED: Record<CredentialCodecFailure, string> = {
-  no_host:
-    "PowerShell, which Windows needs to encrypt it, could not be started. Add %SystemRoot%\\System32\\WindowsPowerShell\\v1.0 " +
-    "to PATH, or set AIGD_DPAPI_POWERSHELL to the full path of powershell.exe (or pwsh.exe), then try again.",
+  no_host: `PowerShell, which Windows needs to encrypt it, could not be started. To fix that, ${DPAPI_HOST_REMEDY}, then try again.`,
   timeout:
     "PowerShell, which Windows needs to encrypt it, did not answer in time. Close other programs and try again. If that " +
     "does not help, restart the computer.",
