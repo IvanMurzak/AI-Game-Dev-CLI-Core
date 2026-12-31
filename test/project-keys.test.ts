@@ -485,6 +485,30 @@ describe("getOrMintProjectKey — the §6 get-or-mint rule", () => {
     expect(await res.revokePrevious!()).toMatch(/k0.*HTTP 500/);
   });
 
+  it("caches the new key also while a refresh of the same provider holds the lock (DEV-1327)", async () => {
+    let refreshing: Promise<MachineCredentials> | undefined;
+    const credentials = provider(signedInDoc(), {
+      refresh: async () => {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        return { ok: true, accessToken: jwt("usr_alice", "new"), refreshToken: "rt2", expiresAt: FAR };
+      },
+    });
+    const transport = fakeTransport();
+    const mint = transport.mint.bind(transport);
+    transport.mint = async (req) => {
+      refreshing = credentials.refresh();
+      while (!credentials.lock.isHeld) await new Promise((resolve) => setTimeout(resolve, 1));
+      return mint(req);
+    };
+    const store = new ProjectKeyStore(credentials.store.baseDirectory, identityCredentialCodec);
+
+    const result = await getOrMintProjectKey({ pin: PIN, engine: "unity", issuer: ISSUER, credentials, store, transport });
+
+    expect(result).toMatchObject({ kind: "ok", source: "minted", warnings: [] });
+    expect(store.get(ISSUER, PIN)?.key).toBe("agd_pk_minted1");
+    expect((await refreshing)?.refreshToken).toBe("rt2");
+  });
+
   it("revoke uses the REFRESHED token when the mint needed a 401 retry", async () => {
     const refresher: TokenRefresher = {
       refresh: async () => ({ ok: true, accessToken: "fresh-agent", refreshToken: "rt2", expiresAt: FAR }),

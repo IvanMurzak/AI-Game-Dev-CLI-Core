@@ -33,8 +33,9 @@ import { tokenUrl, type DeviceTokenResponse } from "./oauth-device-flow.js";
  * The result of a refresh attempt — a value, never a throw. A failure carries the OAuth `error`
  * code as `reason`, the server's `error_description` (when sent) as `description`, and
  * `transient: true` when the outcome says nothing about the token itself (network error, timeout,
- * 5xx/429/408, an unparseable body) — the provider retries those promptly so a lost-response
- * retry lands inside the server's rotation grace window instead of after it.
+ * an abort by the caller, 5xx/429/408, an unparseable body) — the provider retries those promptly so a
+ * lost-response retry lands inside the server's rotation grace window instead of after it. After an
+ * abort it leaves the retry to the next call.
  */
 export type TokenRefreshResult =
   | { ok: true; accessToken: string; refreshToken?: string; expiresAt?: string }
@@ -232,9 +233,9 @@ export class HttpTokenRefresher implements TokenRefresher {
       }
       return buildRefreshResult(response.ok, response.status, parsed, this._now);
     } catch (err) {
-      // Fail closed on any network/abort error — the store is never touched here. Transient unless
-      // the CALLER cancelled (a deliberate abort must not be retried behind its back).
-      return { ok: false, reason: describeErrorWithCause(err), transient: !signal?.aborted };
+      // Fail closed on any network/abort error — the store is never touched here. Always transient: the
+      // server may have rotated the token before the CALLER cancelled, too.
+      return { ok: false, reason: describeErrorWithCause(err), transient: true };
     } finally {
       clearTimeout(timer);
       if (signal) signal.removeEventListener("abort", onAbort);

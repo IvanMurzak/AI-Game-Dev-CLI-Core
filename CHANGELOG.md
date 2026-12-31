@@ -28,6 +28,20 @@ MINOR component is the breaking-capable one (caret consumers on `^0.3.0` do not 
   `no-login` with `codecFailure: "timeout"`, not the mint's `HTTP 401`.
 - `setupMcp` says to retry when the sign-in could not be read in time; it said to sign in.
 
+### Fixed — overlapping calls and an aborted refresh no longer fail as "sign in again" (minor, DEV-1327)
+
+- Two calls of `MachineCredentialProvider.getAccessToken` / `refresh` at once, when the token needed a refresh: the second
+  failed with `credential lock is non-reentrant`, even while its token was still valid. They now run one after another
+  (also for different families, and for two providers with one `lock`), and a call that waited gets the token the one
+  before it got, without a request of its own. When that one failed, it fails the same way. Its `signal` ends the wait;
+  `readTimeoutMs` does not count it.
+- A refresh ended by the caller's `signal` held the next one back for 60 s, with "This operation was aborted" as the
+  reason to sign in. It is now 5 s, the message says to retry shortly, and the next request presents the same client id.
+  The aborted call rejects with the signal's reason, unless its token is still valid or the server had refused it. A call
+  aborted before its request sends none and holds nothing back.
+- `HttpTokenRefresher.refresh` returns `transient: true` for an abort too; it was `false`.
+- `getOrMintProjectKey` and the regenerate call could not cache the new key while a refresh of the same provider ran.
+
 ### Added — what the CLIs say and how long they wait when the saved sign-in cannot be read or written (minor, DEV-1325)
 
 - `createProjectKeyResolver` takes `{ readTimeoutMs }`. Without it the limit is `SIGN_IN_READ_LIMIT_MS` (60 s); it was two

@@ -582,8 +582,10 @@ async function resolveProjectKey(options: GetOrMintProjectKeyOptions, forceMint:
     let cachedNewKey = true;
     try {
       // The read-merge-write runs under the machine store lock (credentials.lock — shared with the
-      // C# plugin), so two concurrent writers cannot drop each other's entries.
-      await options.credentials.lock.withLock(() => store.put({
+      // C# plugin), so two concurrent writers cannot drop each other's entries. In turn: a refresh of
+      // the same provider may hold that lock object, which is not reentrant.
+      const { lock } = options.credentials;
+      await lock.inTurn(() => lock.withLock(() => store.put({
         key: minted.minted.key,
         keyId: minted.minted.keyId,
         pin,
@@ -591,7 +593,7 @@ async function resolveProjectKey(options: GetOrMintProjectKeyOptions, forceMint:
         sub: login.sub,
         engine: options.engine,
         createdAt: minted.minted.createdAt,
-      }));
+      })));
     } catch (err) {
       cachedNewKey = false;
       warnings.push(

@@ -218,7 +218,7 @@ describe("refresh failure classification (description, transient, client-id mism
     expect(await respond(502, "")).toMatchObject({ reason: "empty token response", transient: true });
   });
 
-  it("a network error is transient; a CALLER abort is not (never retried behind its back)", async () => {
+  it("a network error is transient, and so is a CALLER abort: the server may have rotated already", async () => {
     const failing = new HttpTokenRefresher({
       defaultServerBaseUrl: "https://ai-game.dev",
       fetchImpl: vi.fn(async () => {
@@ -238,7 +238,7 @@ describe("refresh failure classification (description, transient, client-id mism
     });
     expect(await aborted.refresh({ refreshToken: "r", clientId: "c", signal: controller.signal })).toMatchObject({
       ok: false,
-      transient: false,
+      transient: true,
     });
   });
 });

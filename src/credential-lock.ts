@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { randomBytes } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -235,9 +236,19 @@ export function takeoverFileName(lockFileName: string): string {
 const BACKOFF_BASE_MS = 25;
 const BACKOFF_CAP_MS = 500;
 
+/** A turn of {@link MachineCredentialLock.inTurn} that the current asynchronous call chain runs in. */
+interface LockTurn {
+  lock: MachineCredentialLock;
+  open: boolean;
+  outer: LockTurn | undefined;
+}
+
+const currentTurn = new AsyncLocalStorage<LockTurn>();
+
 /**
  * The cross-process credential-store lock (04 §2). One instance guards one store directory;
  * non-reentrant — a second {@link acquire} on a held instance throws instead of deadlocking.
+ * Independent callers that share one instance line up with {@link inTurn} first.
  *
  * Intended use (c3 refresher / F6 logout):
  * ```ts
@@ -262,6 +273,10 @@ export class MachineCredentialLock {
 
   /** The exact bytes we wrote into the lock file while held; undefined when not held. */
   private _ownContent: Buffer | undefined;
+
+  /** {@link inTurn}: whether a turn runs, and the callers waiting for theirs. */
+  private _turnTaken = false;
+  private readonly _waitingTurns: Array<() => void> = [];
 
   constructor(baseDirectory?: string, options: MachineCredentialLockOptions = {}) {
     const dir = baseDirectory ?? path.join(os.homedir(), MACHINE_STORE_DIR_NAME);
@@ -398,6 +413,51 @@ export class MachineCredentialLock {
     } finally {
       this.release();
     }
+  }
+
+  /**
+   * @internal Run `fn` once every earlier turn of this instance has ended, however it ended. It does NOT take
+   * the lock: `fn` does, as often as it needs. `waited` tells that another turn ran since the call was made.
+   * An aborted `signal` ends the wait with its reason and never touches a turn that runs.
+   *
+   * A call made from inside a turn runs at once, as a part of it: it would wait for itself. So a nested use
+   * of the held lock still throws.
+   */
+  async inTurn<T>(fn: (waited: boolean) => Promise<T>, signal?: AbortSignal): Promise<T> {
+    let outer = currentTurn.getStore();
+    while (outer?.open === false) outer = outer.outer; // a timer set in a turn outlives it
+    for (let turn = outer; turn !== undefined; turn = turn.outer) {
+      if (turn.lock === this && turn.open) return fn(false);
+    }
+    const waited = this._turnTaken;
+    if (waited) await this.waitForTurn(signal);
+    this._turnTaken = true;
+    const turn: LockTurn = { lock: this, open: true, outer };
+    try {
+      if (waited) signal?.throwIfAborted(); // aborted between the end of the last turn and here
+      return await currentTurn.run(turn, () => fn(waited));
+    } finally {
+      turn.open = false;
+      const next = this._waitingTurns.shift();
+      if (next) next(); // `_turnTaken` stays: the turn is handed over
+      else this._turnTaken = false;
+    }
+  }
+
+  private waitForTurn(signal: AbortSignal | undefined): Promise<void> {
+    signal?.throwIfAborted();
+    return new Promise((resolve, reject) => {
+      const start = () => {
+        signal?.removeEventListener("abort", onAbort);
+        resolve();
+      };
+      const onAbort = () => {
+        this._waitingTurns.splice(this._waitingTurns.indexOf(start), 1);
+        reject(signal?.reason);
+      };
+      this._waitingTurns.push(start);
+      signal?.addEventListener("abort", onAbort, { once: true });
+    });
   }
 
   /**
