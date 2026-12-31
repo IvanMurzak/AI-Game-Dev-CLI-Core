@@ -443,30 +443,44 @@ export class MachineCredentialProvider {
   async getAccessToken(
     options: CredentialCallOptions = {},
   ): Promise<string> {
+    return (await this.getCredentials(options)).accessToken;
+  }
+
+  /**
+   * {@link getAccessToken} for a caller that must know whose token it is: the machine-store document the token
+   * comes from (its `subject` and `serverTarget`), with the top level as {@link refresh} returns it.
+   */
+  async getCredentials(
+    options: CredentialCallOptions = {},
+  ): Promise<MachineCredentials & { accessToken: string }> {
     const plane = options.family ?? "plugin";
     const reads = new SignInReads(this._store, options.signal, options.readTimeoutMs);
     const current = await this.readOrThrowLoginRequired(reads);
     const resolved = current === null ? null : this.resolvePlane(current, plane);
-    if (!resolved?.family.accessToken) {
+    if (!current || !resolved?.family.accessToken) {
       throw new LoginRequiredError("not signed in");
     }
+    const served = (document: MachineCredentials, family: MachineTokenFamily, accessToken: string) => ({
+      ...this.servedDocument(document, family),
+      accessToken,
+    });
 
     if (!this.shouldRefresh(resolved.family)) {
-      return resolved.family.accessToken;
+      return served(current, resolved.family, resolved.family.accessToken);
     }
 
     // The in-call transient retry only when the caller cannot proceed without a new token — a
     // still-valid token is returned at once and the next call retries after the short cooldown.
     const outcome = await this.refreshInTurn(plane, resolved, reads, (family) => this.isExpired(family));
     if ((outcome.kind === "refreshed" || outcome.kind === "adopted") && outcome.family.accessToken) {
-      return outcome.family.accessToken;
+      return served(outcome.document, outcome.family, outcome.family.accessToken);
     }
 
     // Refresh did not produce a token. A still-valid current token must not break the command
     // (transient hiccup, busy lock, or even a just-declared-dead family whose access token has
     // seconds left — the hub will 401 it if it was revoked, landing in the reactive path).
     if (!this.isExpired(resolved.family)) {
-      return resolved.family.accessToken;
+      return served(current, resolved.family, resolved.family.accessToken);
     }
     throw this.failureToError(outcome, options.signal);
   }

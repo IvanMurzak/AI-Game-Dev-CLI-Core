@@ -533,8 +533,9 @@ describe("getOrMintProjectKey — the §6 get-or-mint rule", () => {
   });
 
   it("revoke uses the REFRESHED token when the mint needed a 401 retry", async () => {
+    const fresh = jwt("usr_alice", "fresh");
     const refresher: TokenRefresher = {
-      refresh: async () => ({ ok: true, accessToken: "fresh-agent", refreshToken: "rt2", expiresAt: FAR }),
+      refresh: async () => ({ ok: true, accessToken: fresh, refreshToken: "rt2", expiresAt: FAR }),
     };
     const { credentials, store } = setup(signedInDoc(), refresher);
     seedCache(store);
@@ -545,7 +546,7 @@ describe("getOrMintProjectKey — the §6 get-or-mint rule", () => {
     const res = await regenerateProjectKey({ pin: PIN, engine: "unity", issuer: ISSUER, credentials, store, transport });
     if (res.kind !== "ok") throw new Error(res.reason);
     await res.revokePrevious!();
-    expect(transport.revokes[0]!.accessToken).toBe("fresh-agent");
+    expect(transport.revokes[0]!.accessToken).toBe(fresh);
   });
 
   it("get-or-mint NEVER revokes, even when it re-mints over a rejected cached key", async () => {
@@ -594,6 +595,82 @@ describe("getOrMintProjectKey — the §6 get-or-mint rule", () => {
     expect(res).toMatchObject({ kind: "ok", key: "agd_pk_minted1", source: "minted" });
     expect(transport.validations).toHaveLength(0);
     expect(store.get(ISSUER, PIN)?.key).toBe("agd_pk_minted1");
+  });
+
+  describe("another sign-in is saved while the call runs (DEV-1333)", () => {
+    const BOB_TOKEN = jwt("usr_bob", "agent");
+    const signInAs = (credentials: MachineCredentialProvider, accessToken: string, overrides: Partial<MachineCredentials> = {}) =>
+      credentials.store.write(
+        signedInDoc({ families: { agent: { accessToken, refreshToken: `rt-${accessToken}`, expiresAt: FAR, clientId: "agd-app" } }, ...overrides }),
+      );
+    /** Refuses every token but `accepted`; `onRefused` runs before the 401 is returned. */
+    const refusing = (onRefused: (n: number) => void, accepted?: string, validate?: ProjectKeyValidation) =>
+      fakeTransport({
+        validate,
+        mint: (req, n) => {
+          if (req.accessToken === accepted) return { ok: true, minted: { key: "agd_pk_bob", keyId: "k-bob", pin: req.pin, createdAt: "t" } };
+          onRefused(n);
+          return { ok: false, status: 401, reason: "HTTP 401" };
+        },
+      });
+    const call = { pin: PIN, engine: "unity", issuer: ISSUER } as const;
+
+    it("another account during a refused mint: the key is cached as the new account's", async () => {
+      const { credentials, store } = setup();
+      const transport = refusing(() => signInAs(credentials, BOB_TOKEN), BOB_TOKEN);
+      const res = await getOrMintProjectKey({ ...call, credentials, store, transport });
+      expect(res).toMatchObject({ kind: "ok", key: "agd_pk_bob", source: "minted" });
+      expect(store.get(ISSUER, PIN)).toMatchObject({ key: "agd_pk_bob", sub: "usr_bob" });
+      expect(transport.mints.map((m) => m.accessToken)).toEqual([AGENT_TOKEN, BOB_TOKEN]);
+    });
+
+    it("regenerate: the old account's key is not revoked with the new account's token", async () => {
+      const { credentials, store } = setup();
+      seedCache(store);
+      const transport = refusing(() => signInAs(credentials, BOB_TOKEN), BOB_TOKEN);
+      const res = await regenerateProjectKey({ ...call, credentials, store, transport });
+      expect(res).toMatchObject({ kind: "ok", key: "agd_pk_bob" });
+      expect(res.kind === "ok" && res.revokePrevious).toBeUndefined();
+      expect(res.kind === "ok" && res.previousKey).toBeUndefined();
+    });
+
+    it("another server during a refused mint: its token is not sent to this issuer", async () => {
+      const { credentials, store } = setup();
+      // The same account: only the server tells the two sign-ins apart.
+      const staging = jwt("usr_alice", "staging");
+      const transport = refusing(() => signInAs(credentials, staging, { serverTarget: "https://staging.ai-game.dev" }));
+      const res = await getOrMintProjectKey({ ...call, credentials, store, transport });
+      expect(res).toMatchObject({ kind: "no-login", reason: expect.stringContaining("staging.ai-game.dev") });
+      expect(transport.mints.map((m) => m.accessToken)).toEqual([AGENT_TOKEN]);
+      expect(store.get(ISSUER, PIN)).toBeUndefined();
+    });
+
+    it.each([
+      ["account", BOB_TOKEN, {}],
+      ["server", jwt("usr_alice", "staging"), { serverTarget: "https://staging.ai-game.dev" }],
+    ])("another %s while the cached key is validated: the first mint is checked too", async (what, token, overrides) => {
+      const { credentials, store } = setup();
+      seedCache(store);
+      const transport = refusing(() => {}, BOB_TOKEN, "invalid");
+      const validate = transport.validate.bind(transport);
+      transport.validate = async (...args) => {
+        signInAs(credentials, token, overrides);
+        return validate(...args);
+      };
+      const res = await getOrMintProjectKey({ ...call, credentials, store, transport });
+      expect(res.kind).toBe(what === "account" ? "ok" : "no-login");
+      expect(transport.mints.map((m) => m.accessToken)).toEqual(what === "account" ? [BOB_TOKEN] : []);
+      expect(store.get(ISSUER, PIN)?.sub).toBe(what === "account" ? "usr_bob" : "usr_alice");
+    });
+
+    it("a sign-in that changes at every try ends in an error that says to try again", async () => {
+      const { credentials, store } = setup();
+      const transport = refusing((n) => signInAs(credentials, jwt(`usr_${n}`, "agent")));
+      const res = await getOrMintProjectKey({ ...call, credentials, store, transport });
+      expect(res).toMatchObject({ kind: "error", reason: expect.stringContaining("try again") });
+      expect(transport.mints).toHaveLength(2);
+      expect(store.get(ISSUER, PIN)).toBeUndefined();
+    });
   });
 });
 
