@@ -51,7 +51,7 @@ import {
  *  6. Rate discipline: at most one network refresh attempt per family per skew window per
  *     provider (one provider per CLI process). A TRANSIENT failure (network error, timeout, 5xx)
  *     is retried once promptly and then only held back for {@link TRANSIENT_REFRESH_COOLDOWN_MS}.
- *     A request the caller aborted is transient too, without the prompt retry:
+ *     A request the caller aborted is transient too; its prompt retry is left to a call that waited for it:
  *     the server may have rotated the token and lost the response, and the retry of the same
  *     token is absorbed only inside its short rotation grace window — holding it back for the
  *     whole skew window turned a lost response into a family revoke ("reuse detected").
@@ -343,8 +343,8 @@ export class MachineCredentialProvider {
   private readonly _transientRetryDelayMs: number;
   private readonly _persistedMemo: PersistedDeadFamilyMemo | undefined;
 
-  /** Rate discipline (04 §3 rule 6): last network attempt per family, and whether it was transient. */
-  private readonly _lastAttempt = new Map<CredentialFamilyName, { at: number; transient: boolean }>();
+  /** Rate discipline (04 §3 rule 6): last network attempt per family, whether it was transient, and whether its caller aborted. */
+  private readonly _lastAttempt = new Map<CredentialFamilyName, { at: number; transient: boolean; aborted?: boolean }>();
   /** Families this process observed dying (rule 5): family → {reason, the dead refresh token}. */
   private readonly _deadFamilies = new Map<
     CredentialFamilyName,
@@ -530,7 +530,7 @@ export class MachineCredentialProvider {
         else if (busy && busy.endedAt >= queuedAt) failure = busy.outcome;
       }
       if (failure === undefined) {
-        const own = await this.refreshFamily(name, family, reads, { retryTransient: retryTransient(family) });
+        const own = await this.refreshFamily(name, family, reads, { retryTransient: retryTransient(family), waited });
         if (own.kind === "refreshed" || own.kind === "adopted") return own;
         failure = own;
         // Not when the caller aborted: that is its own end, and the cooldown of what it sent (rule 6) holds anyway.
@@ -557,7 +557,7 @@ export class MachineCredentialProvider {
     name: CredentialFamilyName,
     snapshot: MachineTokenFamily,
     reads: SignInReads,
-    options: { retryTransient: boolean },
+    options: { retryTransient: boolean; waited: boolean },
   ): Promise<RefreshOutcome> {
     const { signal } = reads;
     // Rule 5, "never loop": a family this process saw die stays dead — unless the credential was
@@ -575,13 +575,18 @@ export class MachineCredentialProvider {
     const last = this._lastAttempt.get(name);
     const window = last?.transient ? TRANSIENT_REFRESH_COOLDOWN_MS : this._skewMs;
     if (last !== undefined && this._clock() - last.at < window) {
-      return {
-        kind: "failed",
-        reason:
-          this._lastFailureReason ??
-          "refresh already attempted for this family within the current skew window",
-        transient: last.transient,
-      };
+      // A call that waited for one its caller aborted is not to fail for that: it makes the prompt retry
+      // the aborted one left out.
+      if (!(options.waited && options.retryTransient && last.aborted)) {
+        return {
+          kind: "failed",
+          reason:
+            this._lastFailureReason ??
+            "refresh already attempted for this family within the current skew window",
+          transient: last.transient,
+        };
+      }
+      await sleep(this._transientRetryDelayMs);
     }
 
     // Rule 5 across processes: an earlier process (this CLI's previous run, an engine plugin, the
@@ -609,6 +614,11 @@ export class MachineCredentialProvider {
       if (!signal?.aborted) {
         outcome = await this.lockedAttempt(name, snapshot, reads);
       }
+    }
+
+    if (outcome.kind === "failed" && outcome.transient && signal?.aborted) {
+      const attempt = this._lastAttempt.get(name);
+      if (attempt) attempt.aborted = true;
     }
 
     if (outcome.kind !== "invalid-grant") {

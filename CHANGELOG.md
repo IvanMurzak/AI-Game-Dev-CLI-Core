@@ -38,7 +38,8 @@ MINOR component is the breaking-capable one (caret consumers on `^0.3.0` do not 
 - A refresh ended by the caller's `signal` held the next one back for 60 s, with "This operation was aborted" as the
   reason to sign in. It is now 5 s, the message says to retry shortly, and the next request presents the same client id.
   The aborted call rejects with the signal's reason, unless its token is still valid or the server had refused it. A call
-  aborted before its request sends none and holds nothing back.
+  aborted before its request sends none and holds nothing back. A call that waited for the aborted one and needs a new token
+  sends the request again after 1 s instead of failing.
 - `HttpTokenRefresher.refresh` returns `transient: true` for an abort too; it was `false`.
 - `getOrMintProjectKey` and the regenerate call could not cache the new key while a refresh of the same provider ran.
 

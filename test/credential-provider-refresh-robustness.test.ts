@@ -670,17 +670,47 @@ describe("a refresh the caller aborted (DEV-1327)", () => {
     expect(refresher.calls).toHaveLength(0);
   });
 
-  it("a call that waited for an aborted one keeps to the cooldown", async () => {
+  it("a call that waited for an aborted one does the retry, one request for all that waited", async () => {
     const { calls, refresher, sent } = manualRefresher();
-    const clock = { now: NOW };
-    const p = provider(freshStore(collapsedV1()), refresher, { clock: () => clock.now });
+    const p = provider(freshStore(collapsedV1()), refresher);
+    const controller = new AbortController();
+    const first = p.getAccessToken({ signal: controller.signal }).catch((err: unknown) => err);
+    await sent(1);
+    const waiting = Promise.all([p.getAccessToken(), p.refresh()]);
+    controller.abort();
+    await sent(2);
+    calls[1]!.answer(ROTATED);
+    const [second, third] = await waiting;
+    expect([second, third.accessToken]).toEqual(["fresh-a", "fresh-a"]);
+    expect(await first).toBe(controller.signal.reason);
+    expect(calls.map((c) => [c.clientId, c.refreshToken])).toEqual([["unity-mcp-cli", "old-r"], ["unity-mcp-cli", "old-r"]]);
+  });
+
+  it("aborted in the pause before its own retry, it leaves that retry to the call that waited", async () => {
+    const { calls, refresher, sent } = manualRefresher();
+    const p = provider(freshStore(collapsedV1()), refresher, { transientRetryDelayMs: 50 });
     const controller = new AbortController();
     const first = p.getAccessToken({ signal: controller.signal }).catch((err: unknown) => err);
     await sent(1);
     const second = p.getAccessToken();
+    calls[0]!.answer(NETWORK_DOWN);
+    await settle();
     controller.abort();
-    await expect(second).rejects.toThrow(/failed temporarily .*retry shortly/);
+    await sent(2);
+    calls[1]!.answer(ROTATED);
+    expect(await second).toBe("fresh-a");
     expect(await first).toBe(controller.signal.reason);
+  });
+
+  it("a call that waited for an aborted one with a still-valid token returns it without a request", async () => {
+    const { calls, refresher, sent } = manualRefresher();
+    const p = provider(freshStore({ ...collapsedV1(), expiresAt: iso(30_000) }), refresher);
+    const controller = new AbortController();
+    const first = p.getAccessToken({ signal: controller.signal });
+    await sent(1);
+    const second = p.getAccessToken();
+    controller.abort();
+    expect(await Promise.all([first, second])).toEqual(["old-a", "old-a"]);
     expect(calls).toHaveLength(1);
   });
 });
