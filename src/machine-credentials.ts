@@ -611,8 +611,9 @@ export class MachineCredentialStore {
   }
 
   /**
-   * @internal Remember a renewed `family` whose write failed, for {@link saveRenewal}. Call it in the
-   * lock hold of the renewal; `state` is what a read in that hold returned.
+   * @internal Remember a renewed `family` until a write of it succeeds, for the reads of this process and for
+   * {@link saveRenewal}. Call it once per renewal, before the write, in the lock hold of the renewal; `state` is what a
+   * read in that hold returned.
    */
   keepRenewal(state: MachineCredentialStoreState, name: string, family: MachineTokenFamily): void {
     if (state.status !== "ok") return;
@@ -865,11 +866,13 @@ export class MachineCredentialStore {
 
   /**
    * @internal {@link writeFamily} for a renewed `family`, without blocking the event loop while PowerShell encrypts, for
-   * at most the 20 s of the synchronous call. Call it in the hold of `lock` in which `state` was read. Throws when the file is
-   * no longer the one `state` was read from: {@link keepRenewal} and {@link saveRenewal} then merge the two.
+   * at most the 20 s of the synchronous call. Call it in the hold of `lock` in which `state` was read, after
+   * {@link keepRenewal}: this process then reads the new tokens meanwhile, and a write that failed is made up for by
+   * {@link saveRenewal}. Throws also when the file is no longer the one `state` was read from: saveRenewal merges the two.
    *
    * The old refresh token is spent by now, so a `process.exit` meanwhile does not lose the new one: the exit
-   * waits for a synchronous save, for the time that is left, and releases the lock. The later tries of
+   * waits for a synchronous save and releases the lock. It has the whole 20 s again: PowerShell starts anew. The lock is
+   * refreshed first, so that it does not go stale meanwhile. The later tries of
    * {@link saveRenewal} have no such protection.
    */
   async writeRenewedFamily(
@@ -882,11 +885,10 @@ export class MachineCredentialStore {
     const file = fileOfState.get(state);
     const document = withFamily(state.credentials, name, family);
     const plaintext = serialize(document);
-    const timeoutMs = dpapiCallTimeoutMs();
-    const deadline = Date.now() + timeoutMs;
     const saveOnExit = (): void => {
       try {
-        this.replaceUnchanged(file, dpapiTransform("Protect", plaintext, Math.max(1, deadline - Date.now())));
+        lock.refresh();
+        this.replaceUnchanged(file, this._codec.encrypt(plaintext));
       } catch {
         // nothing is left to retry it, and the file is untouched
       }
@@ -894,7 +896,7 @@ export class MachineCredentialStore {
     };
     process.once("exit", saveOnExit);
     try {
-      if (!this.replaceUnchanged(file, await this.encryptAsync(plaintext, timeoutMs))) {
+      if (!this.replaceUnchanged(file, await this.encryptAsync(plaintext, dpapiCallTimeoutMs()))) {
         throw new Error("the credential file changed while the renewed sign-in was encrypted");
       }
     } finally {
@@ -1253,7 +1255,7 @@ const hostUnavailable = (tried: readonly string[]): PowerShellHostUnavailableErr
  * start failure, so it is re-thrown immediately instead of walking to the next candidate; the store
  * maps it to the structured `"unreadable"` (read) / `"unwritable"` (write) outcome (04 §1/§4).
  */
-function dpapiTransform(action: "Protect" | "Unprotect", input: Buffer, timeoutMs = dpapiTimeoutsMs.call): Buffer {
+function dpapiTransform(action: "Protect" | "Unprotect", input: Buffer): Buffer {
   const { args, env } = dpapiInvocation(action, input);
   const resolution = resolvePowerShellHosts();
   const attempts = orderedHosts(resolution);
@@ -1267,7 +1269,7 @@ function dpapiTransform(action: "Protect" | "Unprotect", input: Buffer, timeoutM
         // Capture stderr instead of inheriting it (execFileSync's default): a refused blob would
         // otherwise print PowerShell's raw exception into the CLI's own stderr.
         stdio: ["ignore", "pipe", "pipe"],
-        timeout: timeoutMs,
+        timeout: dpapiTimeoutsMs.call,
         windowsHide: true,
       });
     } catch (err) {

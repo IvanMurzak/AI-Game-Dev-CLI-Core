@@ -879,6 +879,9 @@ export class MachineCredentialProvider {
       );
     }
 
+    // From here on this process reads the new tokens: the ones in the file are spent. A write that fails is made up for
+    // once the lock is released.
+    this._store.keepRenewal(state, name, rotated);
     try {
       // Same lock hold (c1 review A1): the read-modify-write cycle is entirely inside the lock.
       // For `legacy` this rewrites a v1 document as v2 `families.legacy` (+ mirror while it is
@@ -886,7 +889,6 @@ export class MachineCredentialProvider {
       const written = await this._store.writeRenewedFamily(name, rotated, state, this._lock);
       return { kind: "refreshed", family: rotated, document: written };
     } catch (err) {
-      this._store.keepRenewal(state, name, rotated); // saved again once the lock is released
       const unsaved = { ...document, families: { ...effectiveFamilies(document), [name]: rotated } };
       if (err instanceof MachineCredentialStoreUnreadableError) {
         // A3: something corrupted the store under us (a non-lock-honoring writer) — never

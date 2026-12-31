@@ -15,6 +15,8 @@ MINOR component is the breaking-capable one (caret consumers on `^0.3.0` do not 
   desktop App's sign-in service) answered nobody meanwhile: 0.3 to 0.6 s as a rule, up to 20 s. It now waits for PowerShell
   asynchronously, in the same hold of the credential lock and with the same 20 s limit. The file and its protection
   are the same.
+- The renewed token is what this process reads from the start of that wait, so a sign-out meanwhile revokes it and not the
+  spent one.
 - A `process.exit` during that wait still saves the renewed token first, synchronously, and releases the lock.
 - A file that something changed without the lock meanwhile is not overwritten; the renewal is merged into it after the lock.
 
