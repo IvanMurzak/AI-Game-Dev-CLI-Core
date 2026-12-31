@@ -498,16 +498,16 @@ export class MachineCredentialProvider {
     const reads = new SignInReads(this._store, options.signal, options.readTimeoutMs);
     const current = await this.readOrThrowLoginRequired(reads);
     const resolved = current === null ? null : this.resolvePlane(current, plane);
+    if (!current || !resolved) throw new LoginRequiredError("no refresh token");
+
     const rejected = options.rejectedAccessToken;
     const alreadyRenewed = (family: MachineTokenFamily) => !!rejected && this.hasOtherLiveToken(family, rejected);
-    const renewable = !!resolved?.family.refreshToken;
-    if (current && resolved && alreadyRenewed(resolved.family) && !(renewable && this.shouldRefresh(resolved.family))) {
+    const renewable = !!resolved.family.refreshToken;
+    if (alreadyRenewed(resolved.family) && (!renewable || !this.shouldRefresh(resolved.family))) {
       options.signal?.throwIfAborted();
       return this.servedDocument(current, resolved.family);
     }
-    if (!current || !resolved || !renewable) {
-      throw new LoginRequiredError("no refresh token");
-    }
+    if (!renewable) throw new LoginRequiredError("no refresh token");
 
     const outcome = await this.refreshInTurn(plane, resolved, reads, (family) => !alreadyRenewed(family));
     if (outcome.kind === "refreshed" || outcome.kind === "adopted") {
@@ -517,11 +517,10 @@ export class MachineCredentialProvider {
     if (alreadyRenewed(resolved.family) && !options.signal?.aborted) {
       // Read again (an unchanged file costs nothing): the user may have signed out or in as another one meanwhile.
       const state = await this.readAgain(reads);
-      if (state === null || state.status === "unreadable") return this.servedDocument(current, resolved.family);
-      const now = state.status === "ok" && state.credentials ? this.resolvePlane(state.credentials, plane) : null;
-      if (state.status === "ok" && now && alreadyRenewed(now.family)) {
-        return this.servedDocument(state.credentials, now.family);
-      }
+      // Not readable now: go by what this call read first.
+      const latest = state === null || state.status === "unreadable" ? current : state.status === "ok" ? state.credentials : null;
+      const now = latest && this.resolvePlane(latest, plane);
+      if (latest && now && alreadyRenewed(now.family)) return this.servedDocument(latest, now.family);
     }
     throw this.failureToError(outcome, options.signal);
   }
