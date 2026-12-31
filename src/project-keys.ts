@@ -533,14 +533,14 @@ async function resolveProjectKey(options: GetOrMintProjectKeyOptions, forceMint:
     const store = options.store ?? new ProjectKeyStore(options.credentials.store.baseDirectory);
     const transport = options.transport ?? new HttpProjectKeyTransport();
 
-    const login = await currentLogin(options.credentials, options.issuer, options.readTimeoutMs);
-    if (login.kind === "no-login") return login;
+    const atStart = await currentLogin(options.credentials, options.issuer, options.readTimeoutMs);
+    if (atStart.kind === "no-login") return atStart;
 
     // Reuse needs only the account identity + the key's own validity — never the access token, so
     // a near-expiry machine token does not trigger a refresh round-trip here.
     const cached = store.get(options.issuer, pin);
     if (!forceMint) {
-      if (cached && login.sub !== undefined && cached.sub === login.sub) {
+      if (cached && atStart.sub !== undefined && cached.sub === atStart.sub) {
         const verdict = await transport.validate(options.issuer, cached.key, pin);
         if (verdict !== "invalid") {
           return { kind: "ok", key: cached.key, keyId: cached.keyId, pin, source: "reused", warnings: [] };
@@ -548,21 +548,24 @@ async function resolveProjectKey(options: GetOrMintProjectKeyOptions, forceMint:
       }
     }
 
-    let accessToken: string;
+    let current: MachineCredentials & { accessToken: string };
     try {
-      accessToken = await options.credentials.getAccessToken({ family: "plugin", readTimeoutMs: options.readTimeoutMs });
+      current = await options.credentials.getCredentials({ family: "plugin", readTimeoutMs: options.readTimeoutMs });
     } catch (err) {
-      return noLogin(err instanceof Error ? err.message : String(err), (err as LoginRequiredError).codecFailure);
+      return noLogin(errorMessage(err), (err as LoginRequiredError).codecFailure);
     }
-    const request: ProjectKeyMintRequest = {
+    // Another account or server may be signed in since the last read, so `login` always comes from the document
+    // that holds the token: a token of another server is not sent, and the key belongs to the account that minted it.
+    let login = loginOf(current, options.issuer, current.accessToken);
+    if (login.kind === "no-login") return login;
+    let request: ProjectKeyMintRequest = {
       issuer: options.issuer,
-      accessToken,
+      accessToken: current.accessToken,
       pin,
       engine: options.engine,
       machineName: options.machineName ?? os.hostname(),
       label: options.label,
     };
-    let mintToken = accessToken;
     let minted = await transport.mint(request);
     if (!minted.ok && minted.status === 401) {
       // Reactive: the access token was rejected — refresh once and retry with the rotated token.
@@ -571,17 +574,20 @@ async function resolveProjectKey(options: GetOrMintProjectKeyOptions, forceMint:
         refreshed = await options.credentials.refresh({
           family: "plugin",
           readTimeoutMs: options.readTimeoutMs,
-          rejectedAccessToken: accessToken,
+          rejectedAccessToken: request.accessToken,
         });
       } catch (err) {
         if (isSignInReadTimeout(err)) return noLogin(errorMessage(err), "timeout");
       }
       if (refreshed?.accessToken) {
-        mintToken = refreshed.accessToken;
-        minted = await transport.mint({ ...request, accessToken: mintToken });
+        login = loginOf(refreshed, options.issuer, refreshed.accessToken);
+        if (login.kind === "no-login") return login;
+        request = { ...request, accessToken: refreshed.accessToken };
+        minted = await transport.mint(request);
       }
     }
     if (!minted.ok) return { kind: "error", reason: `minting a project key failed: ${minted.reason}` };
+    const { sub } = login;
 
     const warnings: string[] = [];
     let cachedNewKey = true;
@@ -595,7 +601,7 @@ async function resolveProjectKey(options: GetOrMintProjectKeyOptions, forceMint:
         keyId: minted.minted.keyId,
         pin,
         issuer: issuerOrigin(options.issuer),
-        sub: login.sub,
+        sub,
         engine: options.engine,
         createdAt: minted.minted.createdAt,
       })));
@@ -614,8 +620,8 @@ async function resolveProjectKey(options: GetOrMintProjectKeyOptions, forceMint:
       forceMint &&
       cachedNewKey &&
       cached &&
-      login.sub !== undefined &&
-      cached.sub === login.sub &&
+      sub !== undefined &&
+      cached.sub === sub &&
       typeof cached.keyId === "string" &&
       cached.keyId !== "" &&
       cached.keyId !== newKeyId
@@ -626,7 +632,7 @@ async function resolveProjectKey(options: GetOrMintProjectKeyOptions, forceMint:
         ? undefined
         : async (): Promise<string | undefined> => {
             const revoked = await transport
-              .revoke(options.issuer, mintToken, previousKeyId)
+              .revoke(options.issuer, request.accessToken, previousKeyId)
               .catch((err: unknown) => ({ ok: false as const, status: 0, reason: String(err) }));
             return revoked.ok
               ? undefined
@@ -655,12 +661,7 @@ const noLogin = (reason: string, codecFailure?: CredentialCodecFailure): Extract
 
 type LoginState = { kind: "ok"; sub: string | undefined } | Extract<ProjectKeyResult, { kind: "no-login" }>;
 
-/**
- * The signed-in account for `issuer`, from ONE read of the machine store. The credential must have
- * been issued BY this issuer (its `serverTarget` origin; absent ⇒ the hosted default) — presenting
- * another server's access token here would leak it, so a mismatch is `no-login`. The account `sub`
- * is the stored `subject`, else the `sub` claim of the agent/plugin/legacy access token.
- */
+/** The signed-in account for `issuer`, from ONE read of the machine store. */
 async function currentLogin(credentials: MachineCredentialProvider, issuer: string, timeoutMs: number | undefined): Promise<LoginState> {
   const state = await credentials.store.readStateAsync({ timeoutMs });
   if (state.status === "unreadable") {
@@ -669,17 +670,26 @@ async function currentLogin(credentials: MachineCredentialProvider, issuer: stri
   }
   // A document of `null` parses, and holds no sign-in.
   if (state.status === "missing" || !state.credentials) return { kind: "no-login", reason: "not signed in" };
-  const document = state.credentials;
+  const families = effectiveFamilies(state.credentials);
+  const token = (families.agent ?? families.plugin ?? families.legacy)?.accessToken;
+  return loginOf(state.credentials, issuer, token);
+}
+
+/**
+ * The account of `token`, which `document` holds for `issuer`. The credential must have been issued BY this issuer (its
+ * `serverTarget` origin; absent ⇒ the hosted default) — presenting another server's access token here
+ * would leak it, so a mismatch is `no-login`. The account is the `sub` claim of the token, else the
+ * stored `subject`: a login saved during a refresh can leave the old account's renewed token beside its own `subject`.
+ */
+function loginOf(document: MachineCredentials, issuer: string, token: string | undefined): LoginState {
   const target = typeof document.serverTarget === "string" && document.serverTarget ? document.serverTarget : DEFAULT_CLOUD_BASE_URL;
   const origin = issuerOrigin(issuer);
   const targetOrigin = safeOrigin(target);
   if (targetOrigin !== origin) {
     return { kind: "no-login", reason: `the machine credential belongs to ${targetOrigin ?? "another server"}, not ${origin}` };
   }
-  const families = effectiveFamilies(document);
-  const token = (families.agent ?? families.plugin ?? families.legacy)?.accessToken;
   if (!token) return { kind: "no-login", reason: "not signed in" };
-  const sub = (typeof document.subject === "string" && document.subject) || decodeJwtSubject(token);
+  const sub = decodeJwtSubject(token) || (typeof document.subject === "string" && document.subject);
   return { kind: "ok", sub: sub || undefined };
 }
 

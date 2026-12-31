@@ -386,11 +386,13 @@ describe("getOrMintProjectKey — the §6 get-or-mint rule", () => {
     expect(store.get(ISSUER, PIN)?.sub).toBe("usr_alice");
   });
 
-  it("prefers the stored `subject` over the token's sub claim", async () => {
-    const { credentials, store } = setup(signedInDoc({ subject: "usr_stored" }));
-    const transport = fakeTransport();
-    await getOrMintProjectKey({ pin: PIN, engine: "unity", issuer: ISSUER, credentials, store, transport });
-    expect(store.get(ISSUER, PIN)?.sub).toBe("usr_stored");
+  it.each([
+    ["the token's sub claim over the stored `subject`", AGENT_TOKEN, "usr_alice"],
+    ["the stored `subject` when the token has no sub", "opaque-token", "usr_stored"],
+  ])("caches under %s", async (_what, accessToken, sub) => {
+    const { credentials, store } = setup(signedInDoc({ subject: "usr_stored", families: { agent: { accessToken, expiresAt: FAR } } }));
+    await getOrMintProjectKey({ pin: PIN, engine: "unity", issuer: ISSUER, credentials, store, transport: fakeTransport() });
+    expect(store.get(ISSUER, PIN)?.sub).toBe(sub);
   });
 
   it("no machine login ⇒ no-login, nothing minted", async () => {
@@ -533,8 +535,9 @@ describe("getOrMintProjectKey — the §6 get-or-mint rule", () => {
   });
 
   it("revoke uses the REFRESHED token when the mint needed a 401 retry", async () => {
+    const fresh = jwt("usr_alice", "fresh");
     const refresher: TokenRefresher = {
-      refresh: async () => ({ ok: true, accessToken: "fresh-agent", refreshToken: "rt2", expiresAt: FAR }),
+      refresh: async () => ({ ok: true, accessToken: fresh, refreshToken: "rt2", expiresAt: FAR }),
     };
     const { credentials, store } = setup(signedInDoc(), refresher);
     seedCache(store);
@@ -545,7 +548,7 @@ describe("getOrMintProjectKey — the §6 get-or-mint rule", () => {
     const res = await regenerateProjectKey({ pin: PIN, engine: "unity", issuer: ISSUER, credentials, store, transport });
     if (res.kind !== "ok") throw new Error(res.reason);
     await res.revokePrevious!();
-    expect(transport.revokes[0]!.accessToken).toBe("fresh-agent");
+    expect(transport.revokes[0]!.accessToken).toBe(fresh);
   });
 
   it("get-or-mint NEVER revokes, even when it re-mints over a rejected cached key", async () => {
@@ -594,6 +597,110 @@ describe("getOrMintProjectKey — the §6 get-or-mint rule", () => {
     expect(res).toMatchObject({ kind: "ok", key: "agd_pk_minted1", source: "minted" });
     expect(transport.validations).toHaveLength(0);
     expect(store.get(ISSUER, PIN)?.key).toBe("agd_pk_minted1");
+  });
+
+  describe("another sign-in is saved while the call runs (DEV-1333)", () => {
+    const BOB = signedInAs(jwt("usr_bob", "agent"));
+    // The same account: only the server tells the two sign-ins apart.
+    const STAGING = signedInAs(jwt("usr_alice", "staging"), "https://staging.ai-game.dev");
+    const call = { pin: PIN, engine: "unity", issuer: ISSUER } as const;
+
+    function signedInAs(accessToken: string, serverTarget = ISSUER) {
+      return { accessToken, doc: signedInDoc({ serverTarget, families: { agent: { accessToken, refreshToken: "rt-new", expiresAt: FAR } } }) };
+    }
+
+    /** Accepts Bob's token only; `onRefused` runs before the 401 for any other one is returned. */
+    const bobOnly = (onRefused: () => void = () => {}) =>
+      fakeTransport({
+        mint: (req) => {
+          if (req.accessToken === BOB.accessToken) return { ok: true, minted: { key: "agd_pk_bob", keyId: "k-bob", pin: req.pin, createdAt: "t" } };
+          onRefused();
+          return { ok: false, status: 401, reason: "HTTP 401" };
+        },
+      });
+
+    it("another account during a refused mint: the key is cached as the new account's", async () => {
+      const { credentials, store } = setup();
+      const transport = bobOnly(() => credentials.store.write(BOB.doc));
+      const res = await getOrMintProjectKey({ ...call, credentials, store, transport });
+      expect(res).toMatchObject({ kind: "ok", key: "agd_pk_bob", source: "minted" });
+      expect(store.get(ISSUER, PIN)).toMatchObject({ key: "agd_pk_bob", sub: "usr_bob" });
+      expect(transport.mints.map((m) => m.accessToken)).toEqual([AGENT_TOKEN, BOB.accessToken]);
+    });
+
+    it("regenerate: the old account's key is not revoked with the new account's token", async () => {
+      const { credentials, store } = setup();
+      seedCache(store);
+      const res = await regenerateProjectKey({ ...call, credentials, store, transport: bobOnly(() => credentials.store.write(BOB.doc)) });
+      expect(res).toMatchObject({ kind: "ok", key: "agd_pk_bob" });
+      expect(res.kind === "ok" && res.revokePrevious).toBeUndefined();
+      expect(res.kind === "ok" && res.previousKey).toBeUndefined();
+    });
+
+    it("another server during a refused mint: its token is not sent to this issuer", async () => {
+      const { credentials, store } = setup();
+      const transport = bobOnly(() => credentials.store.write(STAGING.doc));
+      const res = await getOrMintProjectKey({ ...call, credentials, store, transport });
+      expect(res).toMatchObject({ kind: "no-login", reason: expect.stringContaining("staging.ai-game.dev") });
+      expect(transport.mints.map((m) => m.accessToken)).toEqual([AGENT_TOKEN]);
+      expect(store.get(ISSUER, PIN)).toBeUndefined();
+    });
+
+    it.each([
+      { what: "account", next: BOB, kind: "ok", minted: [BOB.accessToken], cachedAs: "usr_bob" },
+      { what: "server", next: STAGING, kind: "no-login", minted: [], cachedAs: "usr_alice" },
+    ])("another $what while the cached key is validated: the first mint uses the new sign-in or none", async ({ next, kind, minted, cachedAs }) => {
+      const { credentials, store } = setup();
+      seedCache(store);
+      const transport = bobOnly();
+      transport.validate = async () => {
+        credentials.store.write(next.doc);
+        return "invalid";
+      };
+      const res = await getOrMintProjectKey({ ...call, credentials, store, transport });
+      expect(res.kind).toBe(kind);
+      expect(transport.mints.map((m) => m.accessToken)).toEqual(minted);
+      expect(store.get(ISSUER, PIN)?.sub).toBe(cachedAs);
+    });
+
+    /** Saves `doc` when the refresh of an expiring token asks for the store lock: after it read the sign-in. */
+    function saveBeforeLock(credentials: MachineCredentialProvider, doc: MachineCredentials): void {
+      const { lock } = credentials;
+      const withLock = lock.withLock.bind(lock);
+      lock.withLock = (action) => {
+        lock.withLock = withLock;
+        credentials.store.write(doc);
+        return withLock(action);
+      };
+    }
+    const EXPIRING = { accessToken: AGENT_TOKEN, refreshToken: "rt-old", expiresAt: new Date(Date.now() + 30_000).toISOString(), clientId: "agd-app" };
+
+    it.each([
+      { what: "account", next: BOB, kind: "ok", minted: [BOB.accessToken], cachedAs: "usr_bob" },
+      { what: "server", next: STAGING, kind: "no-login", minted: [], cachedAs: undefined },
+    ])("another $what while an expiring token waits to be renewed: the adopted token is checked", async ({ next, kind, minted, cachedAs }) => {
+      const { credentials, store } = setup(signedInDoc({ families: { agent: EXPIRING } }));
+      saveBeforeLock(credentials, next.doc);
+      const transport = bobOnly();
+      const res = await getOrMintProjectKey({ ...call, credentials, store, transport });
+      expect(res.kind).toBe(kind);
+      expect(transport.mints.map((m) => m.accessToken)).toEqual(minted);
+      expect(store.get(ISSUER, PIN)?.sub).toBe(cachedAs);
+    });
+
+    it("the old account's token is renewed beside the new sign-in: the key is cached as the old account's", async () => {
+      const renewed = jwt("usr_alice", "renewed");
+      const { credentials, store } = setup({ serverTarget: ISSUER, ...EXPIRING }, {
+        refresh: async () => ({ ok: true, accessToken: renewed, refreshToken: "rt2", expiresAt: FAR }),
+      });
+      // A login merges into a document that names no account (v1), so its token stays there.
+      saveBeforeLock(credentials, { ...BOB.doc, subject: "usr_bob", families: { ...BOB.doc.families, legacy: EXPIRING } });
+      const transport = fakeTransport();
+      const res = await getOrMintProjectKey({ ...call, credentials, store, transport });
+      expect(res.kind).toBe("ok");
+      expect(transport.mints.map((m) => m.accessToken)).toEqual([renewed]);
+      expect(store.get(ISSUER, PIN)?.sub).toBe("usr_alice");
+    });
   });
 });
 
