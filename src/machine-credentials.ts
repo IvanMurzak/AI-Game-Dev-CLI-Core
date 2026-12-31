@@ -667,10 +667,7 @@ export class MachineCredentialStore {
       }
       const bytes = await this.encryptAsync(serialize(credentials), timeLeft());
       const written = await lock.withLock(() => {
-        if (unsavedRenewals.get(key) !== unsaved || !this.fileIs(file)) return false;
-        writeFileAtomicSync(this.credentialsPath, bytes);
-        unsavedRenewals.delete(key);
-        return true;
+        return unsavedRenewals.get(key) === unsaved && this.replaceUnchanged(file, bytes);
       });
       if (written) return;
     }
@@ -753,6 +750,14 @@ export class MachineCredentialStore {
         if (this._decrypting === shared) this._decrypting = undefined;
       }
     }
+  }
+
+  /** Under the lock: write the encrypted document `bytes`, renewals included, unless the file is no longer `file`. */
+  private replaceUnchanged(file: Buffer | undefined, bytes: Buffer): boolean {
+    if (!this.fileIs(file)) return false;
+    writeFileAtomicSync(this.credentialsPath, bytes);
+    unsavedRenewals.delete(this.renewalKey);
+    return true;
   }
 
   /** True while the credential file holds exactly `bytes`. */
@@ -864,7 +869,8 @@ export class MachineCredentialStore {
    * no longer the one `state` was read from: {@link keepRenewal} and {@link saveRenewal} then merge the two.
    *
    * The old refresh token is spent by now, so a `process.exit` meanwhile does not lose the new one: the exit
-   * waits for a synchronous save, for the time that is left, and releases the lock.
+   * waits for a synchronous save, for the time that is left, and releases the lock. The later tries of
+   * {@link saveRenewal} have no such protection.
    */
   async writeRenewedFamily(
     name: "agent" | "plugin" | "legacy",
@@ -878,13 +884,9 @@ export class MachineCredentialStore {
     const plaintext = serialize(document);
     const timeoutMs = dpapiCallTimeoutMs();
     const deadline = Date.now() + timeoutMs;
-    const replaceFile = (bytes: Buffer): void => {
-      if (!this.fileIs(file)) throw new Error("the credential file changed while the renewed sign-in was encrypted");
-      writeFileAtomicSync(this.credentialsPath, bytes);
-    };
     const saveOnExit = (): void => {
       try {
-        replaceFile(dpapiTransform("Protect", plaintext, Math.max(1, deadline - Date.now())));
+        this.replaceUnchanged(file, dpapiTransform("Protect", plaintext, Math.max(1, deadline - Date.now())));
       } catch {
         // nothing is left to retry it, and the file is untouched
       }
@@ -892,11 +894,12 @@ export class MachineCredentialStore {
     };
     process.once("exit", saveOnExit);
     try {
-      replaceFile(await this.encryptAsync(plaintext, timeoutMs));
+      if (!this.replaceUnchanged(file, await this.encryptAsync(plaintext, timeoutMs))) {
+        throw new Error("the credential file changed while the renewed sign-in was encrypted");
+      }
     } finally {
       process.removeListener("exit", saveOnExit);
     }
-    unsavedRenewals.delete(this.renewalKey);
     return document;
   }
 
