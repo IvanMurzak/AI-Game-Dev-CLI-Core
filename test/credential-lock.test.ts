@@ -160,47 +160,6 @@ describe("acquire / release", () => {
     lock.release();
   });
 
-  it("inTurn runs callers in order, whatever becomes of the one before", async () => {
-    const lock = lockAt();
-    const log: string[] = [];
-    const turn = (name: string, fails = false, signal?: AbortSignal) =>
-      lock
-        .inTurn(async (waited) => {
-          log.push(`${name} ${waited}`);
-          await lock.withLock(() => new Promise((resolve) => setTimeout(resolve, 5)));
-          if (fails) throw new Error(name);
-        }, signal)
-        .catch((err: unknown) => void log.push(`${name} failed: ${(err as Error).message}`));
-    const controller = new AbortController();
-    const turns = [turn("a", true), turn("b", false, controller.signal), turn("c"), turn("d", false, AbortSignal.abort(new Error("late")))];
-    controller.abort(new Error("gone"));
-    await Promise.all(turns);
-    expect(log.filter((line) => / (true|false)$/.test(line))).toEqual(["a false", "c true"]);
-    expect(log.filter((line) => line.includes("failed")).sort()).toEqual(["a failed: a", "b failed: gone", "d failed: late"]);
-    await turn("e"); // nobody before it any more
-    expect(log.at(-1)).toBe("e false");
-  });
-
-  it("a waiter aborted in the moment its turn comes passes the turn on", async () => {
-    const lock = lockAt();
-    const controller = new AbortController();
-    const first = lock.inTurn(async () => {});
-    const second = lock.inTurn(async () => "ran", controller.signal);
-    const third = lock.inTurn(async () => "third");
-    await first;
-    controller.abort(new Error("gone"));
-    await Promise.allSettled([second]);
-    expect(await third).toBe("third");
-  });
-
-  it("a turn inside a turn joins it, so nested use of the held lock throws instead of deadlocking", async () => {
-    const lock = lockAt();
-    const nested = () => lock.inTurn(() => lock.withLock(() => "nested"));
-    expect(await lock.inTurn(nested)).toBe("nested");
-    await expect(lock.inTurn(() => lock.withLock(nested))).rejects.toThrow(/non-reentrant/);
-    expect(await nested()).toBe("nested");
-  });
-
   it("release is a safe no-op when the lock file is already gone", async () => {
     const lock = lockAt();
     await lock.acquire();

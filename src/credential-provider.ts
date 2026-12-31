@@ -1,6 +1,7 @@
 import { CredentialLockBusyError, MachineCredentialLock } from "./credential-lock.js";
 import { PersistedDeadFamilyMemo } from "./dead-family-memo.js";
 import { engineAdapters } from "./engine-adapter.js";
+import { inTurn } from "./lock-turns.js";
 import {
   MachineCredentialStoreUnreadableError,
   dpapiCallTimeoutMs,
@@ -33,7 +34,7 @@ import {
  *     {@link MachineCredentialLock}: acquire → **re-read the store** (double-checked — a peer that
  *     already refreshed is adopted without a network call) → refresh (≤15 s) → write → release.
  *     Overlapping calls that need a refresh run one after another, in the order they came
- *     ({@link MachineCredentialLock.inTurn}); one that waited takes over what the call before it got:
+ *     ({@link inTurn}); one that waited takes over what the call before it got:
  *     the new token, or the failure.
  *  2. The refresh request presents the **family's stored `clientId`** (04 §1/D8). The component
  *     default (`defaultClientId` option) is used ONLY when the family stores none — the
@@ -500,7 +501,7 @@ export class MachineCredentialProvider {
     retryTransient: (family: MachineTokenFamily) => boolean,
   ): Promise<RefreshOutcome> {
     const queuedAt = performance.now();
-    const outcome = await this._lock.inTurn(async (waited): Promise<RefreshOutcome> => {
+    const outcome = await inTurn(this._lock, async (waited): Promise<RefreshOutcome> => {
       let { name, family } = resolved;
       let renewed: RefreshOutcome | undefined;
       let failure: RefreshOutcome | undefined;
