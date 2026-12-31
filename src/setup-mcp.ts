@@ -21,6 +21,7 @@ import { MachineCredentialProvider } from "./credential-provider.js";
 import { HttpTokenRefresher } from "./token-refresher.js";
 import { isLoopbackHost } from "./oauth-authcode-flow.js";
 import { getOrMintProjectKey, regenerateProjectKey, type ProjectKeyEngine, type ProjectKeyResult } from "./project-keys.js";
+import { NO_KEY_READ_TIMEOUT_WARNING, SIGN_IN_READ_LIMIT_MS, isSignInReadTimeout } from "./sign-in-store.js";
 
 /**
  * The **setup-mcp policy** — the shared logic that writes a project's AI-agent MCP-client config.
@@ -353,6 +354,8 @@ export async function setupMcp(opts: SetupMcpOptions): Promise<SetupMcpResult> {
         warnings.push(...outcome.warnings);
       } else if (opts.regenerateKey) {
         return { kind: "failure", warnings, error: new Error(`Could not regenerate the project key: ${outcome.reason}`) };
+      } else if (isSignInReadTimeout(outcome)) {
+        warnings.push(NO_KEY_READ_TIMEOUT_WARNING);
       } else {
         warnings.push(
           `No project key written (${outcome.reason}) — the config is URL-only and the agent must sign in with its own OAuth. ` +
@@ -692,11 +695,14 @@ export type ProjectKeyResolver = (request: ProjectKeyRequest) => Promise<Project
  * The default {@link ProjectKeyResolver}: the machine credential store + provider (agent → plugin →
  * legacy family, refreshed under the store lock with the adapter's client id as the legacy default),
  * the `~/.ai-game-dev/project-keys.json` cache, and the HTTP mint/validate transport.
+ * `readTimeoutMs` limits reading the saved sign-in ({@link SIGN_IN_READ_LIMIT_MS} by default).
  */
 export function createProjectKeyResolver(
   adapter: EngineAdapter,
   credentials?: MachineCredentialProvider,
+  options: { readTimeoutMs?: number } = {},
 ): ProjectKeyResolver {
+  const { readTimeoutMs = SIGN_IN_READ_LIMIT_MS } = options;
   return async ({ regenerate, ...request }) => {
     const provider =
       credentials ??
@@ -705,8 +711,7 @@ export function createProjectKeyResolver(
         new HttpTokenRefresher({ defaultServerBaseUrl: request.issuer }),
         { defaultClientId: adapter.clientId },
       );
-    const options = { ...request, credentials: provider };
-    return regenerate ? regenerateProjectKey(options) : getOrMintProjectKey(options);
+    return (regenerate ? regenerateProjectKey : getOrMintProjectKey)({ ...request, credentials: provider, readTimeoutMs });
   };
 }
 

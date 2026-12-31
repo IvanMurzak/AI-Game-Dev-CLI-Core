@@ -6,6 +6,7 @@ import {
   setupMcp,
   resolveSetupMcpPlan,
   isCloudUrl,
+  NO_KEY_READ_TIMEOUT_WARNING,
   DEFAULT_HOSTED_MCP_URL,
   unityAdapter,
   unrealAdapter,
@@ -326,6 +327,12 @@ describe("setup-mcp policy — Cloud project-key header for EVERY client (contra
       expect(content).not.toContain(KEY);
       expect(content).not.toMatch(/http_headers|"headers"/);
     }
+  });
+
+  it("a sign-in that could not be read in time means retry, never sign in again (DEV-1325)", async () => {
+    const { resolver } = fakeResolver({ kind: "no-login", reason: "r", codecFailure: "timeout" });
+    const res = await setupMcp({ adapter: unityAdapter, agentId: "cursor", projectPath: PROJECT, fs: new MemFs(), projectKeyResolver: resolver });
+    expect(res).toMatchObject({ kind: "success", warnings: [NO_KEY_READ_TIMEOUT_WARNING] });
   });
 
   it("the issuer is the AS root of a custom Cloud URL, and the engine comes from the adapter", async () => {

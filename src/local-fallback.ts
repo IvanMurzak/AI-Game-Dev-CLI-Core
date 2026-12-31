@@ -1,3 +1,5 @@
+import * as fs from "node:fs";
+
 import { MachineCredentialStore, type MachineCredentialStoreState } from "./machine-credentials.js";
 
 /**
@@ -26,6 +28,18 @@ export function machineCredentialStatus(store?: MachineCredentialStore): Credent
     return (store ?? new MachineCredentialStore()).readState().status;
   } catch {
     return "unreadable";
+  }
+}
+
+/**
+ * Whether the store holds a sign-in, usable or not: {@link machineCredentialStatus} without decrypting it, which would
+ * block for up to 20 s when PowerShell does not answer. A damaged file is `ok` here.
+ */
+export function savedSignInStatus(store: MachineCredentialStore = new MachineCredentialStore()): CredentialStatus {
+  try {
+    return fs.statSync(store.credentialsPath).size > 0 ? "ok" : "missing";
+  } catch (err) {
+    return ["ENOENT", "ENOTDIR"].includes((err as NodeJS.ErrnoException).code ?? "") ? "missing" : "unreadable";
   }
 }
 

@@ -568,9 +568,13 @@ export class MachineCredentialStore {
     }
   }
 
-  /** The state of a decrypted `file`, with the renewals of this process that it does not hold yet. */
+  /** The state of a decrypted `file`. */
   private stateOf(file: Buffer, plaintext: Buffer): MachineCredentialStoreState {
-    const state = parseDocument(plaintext);
+    return this.withRenewals(file, parseDocument(plaintext));
+  }
+
+  /** `state`, which was read from `file`, with the renewals of this process that the file does not hold yet. */
+  private withRenewals(file: Buffer, state: MachineCredentialStoreState): MachineCredentialStoreState {
     if (state.status === "ok" && state.credentials) {
       for (const [name, entry] of Object.entries(unsavedRenewals.get(this.renewalKey)?.families ?? {})) {
         if (isSpent(effectiveFamilies(state.credentials)[name], entry)) {
@@ -685,13 +689,14 @@ export class MachineCredentialStore {
   /**
    * {@link readState} for a caller that can wait: PowerShell blocks nothing and gets more time than
    * the synchronous call's 20 s, up to `DPAPI_TIMEOUTS_MS.warmUp`, twice. For any other codec it is
-   * the plain {@link readState}. Takes no lock, and a holder of the credential lock must not call it:
-   * the wait outlasts `LOCK_STALE_MS`.
+   * the plain {@link readState}. Takes no lock, and a holder of the credential lock must limit it to
+   * {@link dpapiCallTimeoutMs}: the default wait outlasts `LOCK_STALE_MS`.
    *
    * A file replaced or removed during the wait is read again, so an account that signed out meanwhile
-   * is not returned. Concurrent reads of the same file share one PowerShell.
+   * is not returned. Concurrent reads of the same file share one PowerShell. `known`, an earlier state of
+   * this store, saves PowerShell while the file is still the one it was read from.
    */
-  async readStateAsync(options: ReadStateOptions = {}): Promise<MachineCredentialStoreState> {
+  async readStateAsync(options: ReadStateOptions = {}, known?: MachineCredentialStoreState): Promise<MachineCredentialStoreState> {
     if (this._codec !== dpapiCredentialCodec) return this.readState();
     const deadline = options.timeoutMs === undefined ? Infinity : Date.now() + options.timeoutMs;
     for (let retried = false; ; retried = true) {
@@ -699,6 +704,7 @@ export class MachineCredentialStore {
       if (!Buffer.isBuffer(file)) return file;
       const unsaved = this.unsavedState(file);
       if (unsaved) return unsaved;
+      if (known?.status === "ok" && fileOfState.get(known)?.equals(file)) return this.withRenewals(file, structuredClone(known));
       let state: MachineCredentialStoreState;
       try {
         state = this.stateOf(file, await this.decryptShared(file, deadline, options.signal));

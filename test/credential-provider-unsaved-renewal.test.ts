@@ -357,18 +357,18 @@ describe.skipIf(process.platform === "win32")("PowerShell hangs while the renewe
     };
   }
 
-  it("a renewal starts PowerShell three times: two reads and one write", async () => {
+  it("a renewal starts PowerShell twice: one read and one write", async () => {
     const { provider, pids, refreshToken } = setup(0, 0);
     await provider.getAccessToken();
     expect(refreshToken()).toBe("r1");
-    expect(pids()).toHaveLength(3);
+    expect(pids()).toHaveLength(2);
   });
 
   it("the call returns with the token saved when the next PowerShell answers", async () => {
-    const { provider, pids, refreshToken } = setup(3, 3);
+    const { provider, pids, refreshToken } = setup(2, 2);
     expect(await provider.getAccessToken()).toBe("a1");
     expect(refreshToken()).toBe("r1");
-    expect(pids()).toHaveLength(4);
+    expect(pids()).toHaveLength(3);
   });
 
   it("many stores waiting for PowerShell at once add one exit listener, and leave none that kills later", async () => {
@@ -381,7 +381,7 @@ describe.skipIf(process.platform === "win32")("PowerShell hangs while the renewe
 
   it("the wait for the save ends with the signal, and holds no lock", async () => {
     setDpapiTimeoutsForTests({ call: 1500, warmUp: 5000 });
-    const { dir, lockFile, refreshToken } = setup(3, 4);
+    const { dir, lockFile, refreshToken } = setup(2, 3);
     const controller = new AbortController();
     let heldWhileSaving: boolean | undefined;
     let abortedAt = 0;
@@ -406,11 +406,11 @@ describe.skipIf(process.platform === "win32")("PowerShell hangs while the renewe
 
   it("a CLI that calls process.exit after its command has saved the token, or leaves no PowerShell behind", async () => {
     const run = (dir: string) => promisify(execFile)(process.execPath, [path.join(fixtures, "renew-once.mjs"), dir]);
-    const recovered = setup(3, 3);
+    const recovered = setup(2, 2);
     expect((await run(recovered.dir)).stdout).toBe("r0-access");
     expect(recovered.refreshToken()).toBe("r0-next");
 
-    const hung = setup(3, 99);
+    const hung = setup(2, 99);
     await run(hung.dir);
     expect(hung.refreshToken()).toBe("r0"); // not covered: nothing could encrypt it
     const last = hung.pids().at(-1)!;

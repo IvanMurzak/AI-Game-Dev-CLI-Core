@@ -205,8 +205,9 @@ export interface CredentialCallOptions {
   /** Ends the wait for the saved sign-in and for the refresh request. */
   signal?: AbortSignal;
   /**
-   * Limit for reading the saved sign-in, before anything is sent ({@link ReadStateOptions.timeoutMs}); past
-   * it the call fails with the timeout error. For a caller that must not cut a refresh already sent short.
+   * Limit for reading the saved sign-in ({@link ReadStateOptions.timeoutMs}), all reads of the call together: the
+   * first one, and those of a refresh when another process replaced the file meanwhile. Past it the call fails with
+   * the timeout error. A refresh already sent is never cut short, and the wait for the lock is not counted.
    */
   readTimeoutMs?: number;
 }
@@ -267,6 +268,32 @@ function saveRenewal(
     }
   })();
   return save.running;
+}
+
+/** The reads of the saved sign-in within one call: they share its time limit, and a file that has not changed is decrypted once. */
+class SignInReads {
+  private _known: MachineCredentialStoreState | undefined;
+  private _timeLeftMs: number;
+
+  constructor(
+    private readonly _store: MachineCredentialStore,
+    readonly signal: AbortSignal | undefined,
+    timeoutMs: number | undefined,
+  ) {
+    this._timeLeftMs = timeoutMs ?? Infinity;
+  }
+
+  /** `limitMs` is the limit of this read alone. Rejects as {@link MachineCredentialStore.readStateAsync} does. */
+  async read(limitMs = Infinity): Promise<MachineCredentialStoreState> {
+    const limit = Math.max(0, Math.min(limitMs, this._timeLeftMs));
+    const startedAt = Date.now();
+    try {
+      const timeoutMs = limit === Infinity ? undefined : limit;
+      return (this._known = await this._store.readStateAsync({ signal: this.signal, timeoutMs }, this._known));
+    } finally {
+      this._timeLeftMs -= Date.now() - startedAt;
+    }
+  }
 }
 
 /** Internal outcome of one family-refresh attempt. */
@@ -383,7 +410,8 @@ export class MachineCredentialProvider {
     options: CredentialCallOptions = {},
   ): Promise<string> {
     const plane = options.family ?? "plugin";
-    const current = await this.readOrThrowLoginRequired(options);
+    const reads = new SignInReads(this._store, options.signal, options.readTimeoutMs);
+    const current = await this.readOrThrowLoginRequired(reads);
     const resolved = current === null ? null : this.resolvePlane(current, plane);
     if (!resolved?.family.accessToken) {
       throw new LoginRequiredError("not signed in");
@@ -395,7 +423,7 @@ export class MachineCredentialProvider {
 
     // The in-call transient retry only when the caller cannot proceed without a new token — a
     // still-valid token is returned at once and the next call retries after the short cooldown.
-    const outcome = await this.refreshFamily(resolved.name, resolved.family, options.signal, {
+    const outcome = await this.refreshFamily(resolved.name, resolved.family, reads, {
       retryTransient: this.isExpired(resolved.family),
     });
     if ((outcome.kind === "refreshed" || outcome.kind === "adopted") && outcome.family.accessToken) {
@@ -430,13 +458,14 @@ export class MachineCredentialProvider {
     options: CredentialCallOptions = {},
   ): Promise<MachineCredentials> {
     const plane = options.family ?? "plugin";
-    const current = await this.readOrThrowLoginRequired(options);
+    const reads = new SignInReads(this._store, options.signal, options.readTimeoutMs);
+    const current = await this.readOrThrowLoginRequired(reads);
     const resolved = current === null ? null : this.resolvePlane(current, plane);
     if (current === null || !resolved?.family.refreshToken) {
       throw new LoginRequiredError("no refresh token");
     }
 
-    const outcome = await this.refreshFamily(resolved.name, resolved.family, options.signal, {
+    const outcome = await this.refreshFamily(resolved.name, resolved.family, reads, {
       retryTransient: true,
     });
     if (outcome.kind === "refreshed" || outcome.kind === "adopted") {
@@ -457,9 +486,10 @@ export class MachineCredentialProvider {
   private async refreshFamily(
     name: CredentialFamilyName,
     snapshot: MachineTokenFamily,
-    signal: AbortSignal | undefined,
+    reads: SignInReads,
     options: { retryTransient: boolean },
   ): Promise<RefreshOutcome> {
+    const { signal } = reads;
     // Rule 5, "never loop": a family this process saw die stays dead — unless the credential was
     // replaced since (a fresh login by another surface), which re-arms the family.
     const dead = this._deadFamilies.get(name);
@@ -499,7 +529,7 @@ export class MachineCredentialProvider {
       return { kind: "dead", reason };
     }
 
-    let outcome = await this.lockedAttempt(name, snapshot, signal);
+    let outcome = await this.lockedAttempt(name, snapshot, reads);
     if (options.retryTransient && outcome.kind === "failed" && outcome.transient && !signal?.aborted) {
       // One prompt retry: if the server rotated and only the response was lost, this re-presents
       // the same token seconds later — inside the server's grace window, so it gets the same
@@ -507,7 +537,7 @@ export class MachineCredentialProvider {
       // the meantime is adopted instead.
       await sleep(this._transientRetryDelayMs);
       if (!signal?.aborted) {
-        outcome = await this.lockedAttempt(name, snapshot, signal);
+        outcome = await this.lockedAttempt(name, snapshot, reads);
       }
     }
 
@@ -517,7 +547,9 @@ export class MachineCredentialProvider {
 
     // F3.5: lock released — re-read ONCE more; a racer (an old, non-lock-honoring client) may
     // have rotated legitimately while our doomed request was in flight.
-    const reRead = this.safeReadState();
+    const reRead = await this.readAgain(reads);
+    // The file changed and could not be read in time: most likely the racer's sign-in, so no verdict.
+    if (readTimedOut(reRead)) return { kind: "unreadable", error: unreadableError(reRead) };
     if (reRead?.status === "ok") {
       const family = effectiveFamilies(reRead.credentials)[name];
       if (
@@ -537,11 +569,11 @@ export class MachineCredentialProvider {
   private async lockedAttempt(
     name: CredentialFamilyName,
     snapshot: MachineTokenFamily,
-    signal?: AbortSignal,
+    reads: SignInReads,
   ): Promise<RefreshOutcome> {
     try {
-      const outcome = await this._lock.withLock(() => this.criticalSection(name, snapshot, signal));
-      if (outcome.kind === "refreshed" && this._store.hasUnsavedRenewal) await this.waitForSave(signal);
+      const outcome = await this._lock.withLock(() => this.criticalSection(name, snapshot, reads));
+      if (outcome.kind === "refreshed" && this._store.hasUnsavedRenewal) await this.waitForSave(reads.signal);
       return outcome;
     } catch (err) {
       if (err instanceof CredentialLockBusyError) {
@@ -579,9 +611,9 @@ export class MachineCredentialProvider {
   private async criticalSection(
     name: CredentialFamilyName,
     snapshot: MachineTokenFamily,
-    signal?: AbortSignal,
+    reads: SignInReads,
   ): Promise<RefreshOutcome> {
-    const state = this.safeReadState();
+    const state = await this.readAgain(reads);
     if (state === null) {
       return { kind: "failed", reason: "reading the machine credential store failed" };
     }
@@ -644,13 +676,13 @@ export class MachineCredentialProvider {
           refreshToken,
           clientId: candidate,
           serverTarget: document?.serverTarget,
-          signal,
+          signal: reads.signal,
         });
       } catch (err) {
         // Defensive: a well-behaved refresher fails closed, but a throw is no verdict on the token
         // either — treat it like the transient network failure it almost always is.
         this._onWarning(`Token refresh error (${errorMessage(err)}).`);
-        result = { ok: false, reason: errorMessage(err), transient: !signal?.aborted };
+        result = { ok: false, reason: errorMessage(err), transient: !reads.signal?.aborted };
         break;
       }
       if (!isClientIdMismatch(result) || Date.now() - startedAt > CLIENT_ID_FALLBACK_BUDGET_MS) {
@@ -819,12 +851,12 @@ export class MachineCredentialProvider {
    * Read for the entry points: unreadable → distinct "sign in required (store unreadable)", except a read
    * that timed out: the user is most likely signed in, so that is the store's own, retryable error.
    */
-  private async readOrThrowLoginRequired({ signal, readTimeoutMs }: CredentialCallOptions): Promise<MachineCredentials | null> {
+  private async readOrThrowLoginRequired(reads: SignInReads): Promise<MachineCredentials | null> {
     let state: MachineCredentialStoreState;
     try {
-      state = await this._store.readStateAsync({ signal, timeoutMs: readTimeoutMs });
+      state = await reads.read();
     } catch (err) {
-      if (signal?.aborted) throw err;
+      if (reads.signal?.aborted) throw err;
       this.warnReadFailed(err);
       throw new LoginRequiredError("reading the machine credential store failed");
     }
@@ -837,14 +869,24 @@ export class MachineCredentialProvider {
     return state.status === "ok" ? state.credentials : null;
   }
 
-  private safeRead(): MachineCredentials | null {
-    const state = this.safeReadState();
-    return state?.status === "ok" ? state.credentials : null;
+  /**
+   * Read once more during a refresh, with the time the call has left and at most one codec budget: the store's
+   * lock may be held. `null` when the store cannot be read at all; an aborted signal rejects with its reason.
+   */
+  private async readAgain(reads: SignInReads): Promise<MachineCredentialStoreState | null> {
+    try {
+      return await reads.read(dpapiCallTimeoutMs());
+    } catch (err) {
+      if (reads.signal?.aborted) throw err;
+      this.warnReadFailed(err);
+      return null;
+    }
   }
 
-  private safeReadState(): MachineCredentialStoreState | null {
+  private safeRead(): MachineCredentials | null {
     try {
-      return this._store.readState();
+      const state = this._store.readState();
+      return state.status === "ok" ? state.credentials : null;
     } catch (err) {
       this.warnReadFailed(err);
       return null;
