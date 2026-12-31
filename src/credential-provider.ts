@@ -223,9 +223,9 @@ export interface CredentialCallOptions {
 /** Options of {@link MachineCredentialProvider.refresh}. */
 export interface CredentialRefreshOptions extends CredentialCallOptions {
   /**
-   * The access token the server answered with a 401. When another one is saved by now, the call returns that one
-   * instead of renewing it again. Without this the call cannot tell "already renewed" from "the new one was
-   * rejected too", and always asks the server for a new token, at most once per skew window (rule 6).
+   * The access token the server answered with a 401. When another one is saved by now that is not about to expire,
+   * the call returns it instead of renewing it again. Without this the call cannot tell "already renewed" from
+   * "the new one was rejected too", so a call that comes after a renewal meets the limit of rule 6.
    */
   rejectedAccessToken?: string;
 }
@@ -488,7 +488,8 @@ export class MachineCredentialProvider {
    * a read that timed out. `signal` works as there.
    *
    * With `rejectedAccessToken`, a different token that is already saved is returned without a request, also when
-   * its family has no refresh token. One about to expire is renewed first, and returned when that fails.
+   * its family has no refresh token. One about to expire is renewed first, and returned when that fails for any
+   * reason but an abort (a dead family or a busy lock too), if it is still the saved one. An expired one never is.
    */
   async refresh(
     options: CredentialRefreshOptions = {},
@@ -514,7 +515,13 @@ export class MachineCredentialProvider {
     }
     // As in getAccessToken, a token that still works is better than an error; but an aborted refresh() rejects.
     if (alreadyRenewed(resolved.family) && !options.signal?.aborted) {
-      return this.servedDocument(current, resolved.family);
+      // Read again (an unchanged file costs nothing): the user may have signed out or in as another one meanwhile.
+      const state = await this.readAgain(reads);
+      if (state === null || state.status === "unreadable") return this.servedDocument(current, resolved.family);
+      const now = state.status === "ok" && state.credentials ? this.resolvePlane(state.credentials, plane) : null;
+      if (state.status === "ok" && now && alreadyRenewed(now.family)) {
+        return this.servedDocument(state.credentials, now.family);
+      }
     }
     throw this.failureToError(outcome, options.signal);
   }

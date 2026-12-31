@@ -826,6 +826,27 @@ describe("refresh() told which token the server rejected (DEV-1331)", () => {
     await expect(p.refresh({ rejectedAccessToken: "new-a" })).rejects.toBeInstanceOf(LoginRequiredError);
   });
 
+  it("a dead family: the other saved token is returned while it is valid, then the verdict", async () => {
+    const refresher = scriptedRefresher(() => EXPIRED);
+    const p = provider(freshStore(renewed(30_000)), refresher, { fallbackClientIds: [] });
+    expect((await p.refresh(REJECTED)).accessToken).toBe("new-a");
+    await expect(p.refresh({ rejectedAccessToken: "new-a" })).rejects.toThrow(/no longer valid/);
+    expect(refresher.calls).toHaveLength(1);
+  });
+
+  it("a sign-out or another sign-in while the refresh fails is respected", async () => {
+    const during = (change: (store: MachineCredentialStore) => void) => {
+      const store = freshStore(renewed(30_000));
+      return provider(store, scriptedRefresher(() => {
+        change(store);
+        return NETWORK_DOWN;
+      })).refresh(REJECTED);
+    };
+    await expect(during((store) => fs.rmSync(store.credentialsPath))).rejects.toBeInstanceOf(LoginRequiredError);
+    const other = { ...renewed(3_600_000), accessToken: "other-a", refreshToken: "other-r" };
+    expect(await during((store) => store.write(other))).toMatchObject({ accessToken: "other-a", refreshToken: "other-r" });
+  });
+
   it("a token that expires while its refresh fails is not returned", async () => {
     let now = NOW;
     const refresher = scriptedRefresher(() => {
