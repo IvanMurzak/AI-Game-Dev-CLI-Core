@@ -395,7 +395,7 @@ describe("overlapping calls on one provider run one after another (DEV-1327)", (
   });
 
   it("a call that comes at any moment of a running refresh gets the new token", async () => {
-    for (let ticks = 0; ticks < 40; ticks++) {
+    const callAfter = async (ticks: number) => {
       const store = freshStore(collapsedV1());
       const { calls, refresher, sent } = manualRefresher();
       const p = provider(store, refresher);
@@ -405,8 +405,9 @@ describe("overlapping calls on one provider run one after another (DEV-1327)", (
       for (let i = 0; i < ticks; i++) await Promise.resolve();
       expect(await Promise.all([first, p.getAccessToken()]), `after ${ticks} microtasks`).toEqual(["fresh-a", "fresh-a"]);
       expect(calls).toHaveLength(1);
-    }
-  });
+    };
+    await Promise.all(Array.from({ length: 40 }, (_, ticks) => callAfter(ticks)));
+  }, 30_000); // 40 stores, each written to disk with fsync: seconds on a busy machine
 
   it("a renewed token that is itself about to expire is served, not refused by the rate discipline", async () => {
     const store = freshStore(collapsedV1());
