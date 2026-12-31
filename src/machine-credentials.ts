@@ -848,7 +848,7 @@ export class MachineCredentialStore {
     }
     const { serverTarget } = options;
     const stored = state.status === "ok" ? state.credentials : {};
-    const current = serverTarget !== undefined && isOfOtherServer(stored, serverTarget) ? {} : stored;
+    const current = isOfOtherServer(stored, serverTarget) ? {} : stored;
     const document: MachineCredentials = {
       ...withFamily(current, name, family),
       ...(serverTarget !== undefined ? { serverTarget } : {}),

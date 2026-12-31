@@ -20,8 +20,6 @@ import { decodeJwtSubject } from "./oauth-device-flow.js";
 import { issuerOrigin, safeOrigin, serverTargetOf } from "./server-origin.js";
 import { isSignInReadTimeout } from "./sign-in-store.js";
 
-export { issuerOrigin };
-
 /**
  * **Project keys** (project-keys contract §1/§2/§6) — a NON-expiring, revocable credential strictly
  * bound to ONE project pin, written into third-party AI-agent MCP configs (`Authorization: Bearer

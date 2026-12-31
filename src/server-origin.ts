@@ -33,9 +33,10 @@ export function serverTargetOf(document: { serverTarget?: unknown }): string {
 
 /**
  * True when the tokens of `document` must not be sent to `serverTarget`: it has another origin. The AS root,
- * the `/mcp` hub URL and a pinned URL of one server are the same server.
+ * the `/mcp` hub URL and a pinned URL of one server are the same server. Without a `serverTarget`: false.
  */
-export function isOfOtherServer(document: { serverTarget?: unknown }, serverTarget: string): boolean {
+export function isOfOtherServer(document: { serverTarget?: unknown }, serverTarget: string | undefined): boolean {
+  if (serverTarget === undefined) return false;
   const stored = serverTargetOf(document);
   return (safeOrigin(stored) ?? stored) !== (safeOrigin(serverTarget) ?? serverTarget);
 }

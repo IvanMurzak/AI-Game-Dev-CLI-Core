@@ -39,8 +39,6 @@ import { describeErrorWithCause } from "./network-error.js";
  *     `/mcp/p/<pin>` hub URL, so the credential's refresh base is correct.
  */
 
-export { DEFAULT_CLOUD_BASE_URL };
-
 /** Raised on any enrollment-redeem failure. Carries the HTTP status when one was received. */
 export class EnrollmentError extends Error {
   readonly status?: number;
