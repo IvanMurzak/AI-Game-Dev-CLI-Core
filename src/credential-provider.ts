@@ -533,8 +533,9 @@ export class MachineCredentialProvider {
         const own = await this.refreshFamily(name, family, reads, { retryTransient: retryTransient(family), waited });
         if (own.kind === "refreshed" || own.kind === "adopted") return own;
         failure = own;
-        // Not when the caller aborted: that is its own end, and the cooldown of what it sent (rule 6) holds anyway.
-        if (own.kind === "busy" || (own.kind === "failed" && !(own.transient && reads.signal?.aborted))) {
+        // Not an abort, of this call or of the one whose cooldown it met: the next one that needs a token retries.
+        const aborted = reads.signal?.aborted || this._lastAttempt.get(name)?.aborted;
+        if (own.kind === "busy" || (own.kind === "failed" && !(own.transient && aborted))) {
           lastFailures.set(own.kind === "busy" ? "busy" : name, {
             endedAt: performance.now(),
             refreshToken: family.refreshToken,

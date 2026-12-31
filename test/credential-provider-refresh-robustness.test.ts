@@ -702,6 +702,20 @@ describe("a refresh the caller aborted (DEV-1327)", () => {
     expect(await first).toBe(controller.signal.reason);
   });
 
+  it("a waiting call that needs no new token does not pass the abort on to the next one", async () => {
+    const { calls, refresher, sent } = manualRefresher();
+    const p = provider(freshStore({ ...collapsedV1(), expiresAt: iso(30_000) }), refresher);
+    const controller = new AbortController();
+    const first = p.getAccessToken({ signal: controller.signal });
+    await sent(1);
+    const second = p.getAccessToken();
+    const third = p.refresh();
+    controller.abort();
+    await sent(2);
+    calls[1]!.answer(ROTATED);
+    expect([await first, await second, (await third).accessToken]).toEqual(["old-a", "old-a", "fresh-a"]);
+  });
+
   it("a call that waited for an aborted one with a still-valid token returns it without a request", async () => {
     const { calls, refresher, sent } = manualRefresher();
     const p = provider(freshStore({ ...collapsedV1(), expiresAt: iso(30_000) }), refresher);
