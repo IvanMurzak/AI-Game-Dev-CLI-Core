@@ -16,6 +16,28 @@ MINOR component is the breaking-capable one (caret consumers on `^0.3.0` do not 
   ai-game.dev gives 5 s, so sign-ins there poll as before.
 - `defaultPollIntervalMs` is the interval for a server that gives none; it was a floor under the server's value.
 
+### Fixed — `readTimeoutMs` limits every read of the saved sign-in, also during a refresh (minor, DEV-1325)
+
+- A refresh read the store again under its lock with a call that blocked for up to 20 s, whatever `readTimeoutMs` said. A
+  file that has not changed is no longer decrypted again (one PowerShell less per refresh). A changed one is read within
+  what is left of `readTimeoutMs`, at most 20 s, without blocking the event loop; `signal` ends that wait too, and the
+  call then rejects with the signal's reason.
+- A refresh token the server refused while another process replaced the file: when that file cannot be read in time, the
+  call fails with the timeout error (retry). It was "sign in again".
+- The refresh after a refused mint of a project key keeps to `readTimeoutMs` too; when it times out the result is
+  `no-login` with `codecFailure: "timeout"`, not the mint's `HTTP 401`.
+- `setupMcp` says to retry when the sign-in could not be read in time; it said to sign in.
+
+### Added — what the CLIs say and how long they wait when the saved sign-in cannot be read or written (minor, DEV-1325)
+
+- `createProjectKeyResolver` takes `{ readTimeoutMs }`. Without it the limit is `SIGN_IN_READ_LIMIT_MS` (60 s); it was two
+  tries of 60 s.
+- `savedSignInStatus`: whether there is a saved sign-in, without decrypting it.
+- `signInError`, `isSignInReadTimeout`, `SIGN_IN_READ_TIMEOUT_MESSAGE`, `NO_KEY_READ_TIMEOUT_WARNING`,
+  `SIGN_IN_READ_LIMIT_MS`, `SIGN_IN_RECHECK_MS`: from `cli/src/utils/sign-in-store.ts` of the three engine CLIs, where
+  `isSignInReadTimeout` is `isReadTimeout`. Their `createKeyResolver(credentials)` is
+  `createProjectKeyResolver(adapter, credentials)`.
+
 ## 0.15.0 — 2026-12-31
 
 ### Added — a refusal until the new Terms are accepted has its own code and exit 4 (minor, DEV-1210)

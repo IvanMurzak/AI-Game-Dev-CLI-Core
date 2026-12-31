@@ -96,6 +96,16 @@ export type {
   CredentialCodecFailure,
 } from "./machine-credentials.js";
 
+// ── what to say, and how long to wait, when the saved sign-in cannot be read or written ─────────
+export {
+  SIGN_IN_READ_LIMIT_MS,
+  SIGN_IN_RECHECK_MS,
+  SIGN_IN_READ_TIMEOUT_MESSAGE,
+  NO_KEY_READ_TIMEOUT_WARNING,
+  isSignInReadTimeout,
+  signInError,
+} from "./sign-in-store.js";
+
 // ── cross-process credential-store lock (unified-machine-auth 04 §2; C# twin = b2) ────────────
 export {
   MachineCredentialLock,
@@ -596,6 +606,7 @@ export type {
 export {
   decideLocalFallback,
   machineCredentialStatus,
+  savedSignInStatus,
   signedInButUnusableMessage,
 } from "./local-fallback.js";
 export type { CredentialStatus, LocalFallbackDecision } from "./local-fallback.js";

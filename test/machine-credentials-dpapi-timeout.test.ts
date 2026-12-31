@@ -7,16 +7,19 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   DPAPI_POWERSHELL_HOST_ENV,
   STORED_SIGN_IN_READ_TIMEOUT_REASON,
+  MachineCredentialLock,
   MachineCredentialStore,
   MachineCredentialProvider,
   MachineCredentialStoreUnreadableError,
   MachineCredentialStoreUnwritableError,
   LoginRequiredError,
   commitAgentLogin,
+  createProjectKeyResolver,
   getOrMintProjectKey,
   identityCredentialCodec,
   dpapiCredentialCodec,
   resetPowerShellHostCache,
+  unityAdapter,
   type MachineCredentials,
   type TokenExchangeClient,
   type TokenRefresher,
@@ -309,6 +312,104 @@ describe.skipIf(isWindows)("a saved sign-in whose read times out (DEV-1240)", { 
     // The same sign-in, saved again, keeps the other family.
     expect((await commit()).status).toBe("partial");
     expect(store.read()?.families).toMatchObject({ agent: { accessToken: "agent-a" }, plugin: { accessToken: "saved-p" } });
+  });
+
+  describe("a refresh reads it again under the lock (DEV-1325)", () => {
+    const expired = new Date(Date.now() - 1000).toISOString();
+    const EXPIRED = JSON.stringify({
+      version: 2,
+      serverTarget: "https://ai-game.dev",
+      subject: "usr_A",
+      families: { agent: { accessToken: "old-a", refreshToken: "old-r", expiresAt: expired, clientId: "c" } },
+    });
+    /** An expired sign-in; PowerShell answers its first `answers` calls, then stalls. `replaceFile` is a peer's new sign-in. */
+    function stalling(answers: number) {
+      const dir = freshDir();
+      const store = savedSignIn(fakeHost(dir, 99, 30, answers + 1));
+      fs.writeFileSync(store.credentialsPath, EXPIRED);
+      return { dir, store, replaceFile: () => fs.writeFileSync(store.credentialsPath, DOCUMENT) };
+    }
+    /** The lock, held by a peer that replaces the file just before this process gets it. */
+    function lockAfter(store: MachineCredentialStore, change: () => void): MachineCredentialLock {
+      const lock = new MachineCredentialLock(store.baseDirectory);
+      const withLock = lock.withLock.bind(lock);
+      lock.withLock = async (fn) => withLock(async () => { change(); return fn(); });
+      return lock;
+    }
+
+    it("a file that has not changed needs no PowerShell", async () => {
+      setDpapiTimeoutsForTests({ call: 300, warmUp: 15_000 });
+      const { dir, store } = stalling(1);
+      const sent: string[] = [];
+      const refresher: TokenRefresher = { refresh: async ({ refreshToken }) => { sent.push(refreshToken); return { ok: false, reason: "refused" }; } };
+      const error = await thrownBy(() => new MachineCredentialProvider(store, refresher).getAccessToken());
+      expect(error).toBeInstanceOf(LoginRequiredError);
+      expect(sent).toEqual(["old-r"]);
+      expect(calls(dir)).toBe(1);
+    });
+
+    for (const method of ["getAccessToken", "refresh"] as const) {
+      it(`${method}: a changed file that PowerShell does not decrypt ends at the caller's limit, says retry, and sends nothing`, async () => {
+        setDpapiTimeoutsForTests({ call: 12_000, warmUp: 15_000 });
+        const { dir, store, replaceFile } = stalling(1);
+        const provider = new MachineCredentialProvider(store, noRefresh, { lock: lockAfter(store, replaceFile) });
+        let ticks = 0;
+        const timer = setInterval(() => { ticks++; }, 50);
+        const started = Date.now();
+        const error = await thrownBy(() => provider[method]({ readTimeoutMs: 2000 }));
+        clearInterval(timer);
+        expect(error).toMatchObject({ name: "MachineCredentialStoreUnreadableError", codecFailure: "timeout" });
+        expect(Date.now() - started).toBeLessThan(8000);
+        expect(ticks).toBeGreaterThan(5);
+        expect(calls(dir)).toBe(2);
+        expect(fs.existsSync(provider.lock.lockPath)).toBe(false);
+      });
+    }
+
+    it("without a limit of the caller the lock is held for one codec budget only", async () => {
+      setDpapiTimeoutsForTests({ call: 1000, warmUp: 15_000 });
+      const { store, replaceFile } = stalling(1);
+      const started = Date.now();
+      const error = await thrownBy(() => new MachineCredentialProvider(store, noRefresh, { lock: lockAfter(store, replaceFile) }).getAccessToken());
+      expect(error).toMatchObject({ codecFailure: "timeout" });
+      expect(Date.now() - started).toBeLessThan(8000);
+    });
+
+    it("the signal ends that read with its reason", async () => {
+      const { store, replaceFile } = stalling(1);
+      const reason = new Error("cancelled");
+      const controller = new AbortController();
+      const lock = lockAfter(store, () => { replaceFile(); setTimeout(() => controller.abort(reason), 100); });
+      expect(await thrownBy(() => new MachineCredentialProvider(store, noRefresh, { lock }).getAccessToken({ signal: controller.signal }))).toBe(reason);
+    });
+
+    it("a peer's sign-in that cannot be read after the server refused the old token means retry", async () => {
+      setDpapiTimeoutsForTests({ call: 500, warmUp: 15_000 });
+      const { store, replaceFile } = stalling(1);
+      const refresher: TokenRefresher = { refresh: async () => { replaceFile(); return { ok: false, reason: "invalid_grant" }; } };
+      const events: unknown[] = [];
+      const provider = new MachineCredentialProvider(store, refresher, { onTelemetry: (event) => events.push(event) });
+      expect(await thrownBy(() => provider.getAccessToken())).toMatchObject({ codecFailure: "timeout" });
+      expect(events).toEqual([]);
+    });
+
+    it("a project key: the refresh after a refused mint keeps to the limit and says retry", async () => {
+      setDpapiTimeoutsForTests({ call: 12_000, warmUp: 15_000 });
+      const dir = freshDir();
+      const store = savedSignIn(fakeHost(dir, 99, 30, 3)); // 1 whose sign-in it is, 2 its token
+      const started = Date.now();
+      const resolver = createProjectKeyResolver(unityAdapter, new MachineCredentialProvider(store, noRefresh), { readTimeoutMs: 2000 });
+      const fetchBefore = globalThis.fetch;
+      globalThis.fetch = async () => new Response("{}", { status: 401 });
+      try {
+        expect(await resolver({ issuer: "https://ai-game.dev", pin: "a".repeat(8), engine: "unity", regenerate: false }))
+          .toMatchObject({ kind: "no-login", codecFailure: "timeout" });
+      } finally {
+        globalThis.fetch = fetchBefore;
+      }
+      expect(Date.now() - started).toBeLessThan(10_000);
+      expect(calls(dir)).toBe(3);
+    });
   });
 
   it("a PowerShell that ends without output is unreadable, not a machine that never signed in", async () => {

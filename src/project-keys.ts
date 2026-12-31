@@ -13,9 +13,11 @@ import {
   readTimedOut,
   type CredentialCodec,
   type CredentialCodecFailure,
+  type MachineCredentials,
 } from "./machine-credentials.js";
 import { errorMessage } from "./network-error.js";
 import { decodeJwtSubject } from "./oauth-device-flow.js";
+import { isSignInReadTimeout } from "./sign-in-store.js";
 
 /**
  * **Project keys** (project-keys contract §1/§2/§6) — a NON-expiring, revocable credential strictly
@@ -463,7 +465,7 @@ async function readJson(response: Response): Promise<Record<string, unknown> | n
 
 /** Inputs to {@link getOrMintProjectKey} / {@link regenerateProjectKey}. */
 export interface GetOrMintProjectKeyOptions {
-  /** Limit for each read of the saved sign-in (there are two), as in `CredentialCallOptions`. */
+  /** Limit for reading the saved sign-in, for each of the up to three steps that read it; as in `CredentialCallOptions`. */
   readTimeoutMs?: number;
   /** The v2 routing pin (8 hex). */
   pin: string;
@@ -563,7 +565,12 @@ async function resolveProjectKey(options: GetOrMintProjectKeyOptions, forceMint:
     let minted = await transport.mint(request);
     if (!minted.ok && minted.status === 401) {
       // Reactive: the access token was rejected — refresh once and retry with the rotated token.
-      const refreshed = await options.credentials.refresh({ family: "plugin" }).catch(() => null);
+      let refreshed: MachineCredentials | undefined;
+      try {
+        refreshed = await options.credentials.refresh({ family: "plugin", readTimeoutMs: options.readTimeoutMs });
+      } catch (err) {
+        if (isSignInReadTimeout(err)) return noLogin(errorMessage(err), "timeout");
+      }
       if (refreshed?.accessToken) {
         mintToken = refreshed.accessToken;
         minted = await transport.mint({ ...request, accessToken: mintToken });
