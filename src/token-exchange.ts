@@ -1,7 +1,7 @@
 import { REFRESH_HTTP_TIMEOUT } from "./credential-lock.js";
 import { describeErrorWithCause } from "./network-error.js";
 import { DEFAULT_PLUGIN_SCOPE, tokenUrl } from "./oauth-device-flow.js";
-import { normalizeServerBase } from "./token-refresher.js";
+import { normalizeServerBase } from "./server-origin.js";
 
 /**
  * RFC 8693 token-exchange client (unified-machine-auth 04 §4, O2) — derives the plugin-plane

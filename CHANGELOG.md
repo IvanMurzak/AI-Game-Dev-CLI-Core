@@ -13,11 +13,13 @@ MINOR component is the breaking-capable one (caret consumers on `^0.3.0` do not 
 
 - The saved sign-in has one server for all its tokens. A sign-in on another server that named no account (an enroll
   answered without `sub`), or the same account id, was merged into it: the old server's tokens were then sent to the new
-  server. `MachineCredentialStore.writeFamily` with a `serverTarget` of another origin now replaces the document. The
+  server. `MachineCredentialStore.writeFamily` with a `serverTarget` of another server now replaces the document. The
   login commits and `runEnroll` then revoke the replaced tokens (best effort) and say so through `onWarning`.
 - Replaced tokens are revoked on the server that issued them. After a confirmed account switch to another server they
-  were sent to the new one. An injected `revokeToken` gets only tokens of the new sign-in's server.
-- `derivePluginFamily` with a `serverTarget` returns `aborted`/`subject-changed` when the store is of another server by
+  were sent to the new one. An injected `revokeToken` gets only tokens of the new sign-in's server; another server is
+  asked directly, for at most 3 s, and not at all when the saved sign-in does not name it.
+- `derivePluginFamily` with a `serverTarget` returns `aborted`/`subject-changed` (`plugin-changed` with
+  `expectedPluginRefreshToken`) when the store is of another server by
   the time it writes; the tokens it got were saved as that server's.
 
 ### Fixed — a project key is never minted or cached for the wrong account when the sign-in changes meanwhile (minor, DEV-1333)

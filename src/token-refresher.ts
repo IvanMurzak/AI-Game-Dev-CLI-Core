@@ -1,5 +1,6 @@
 import { REFRESH_HTTP_TIMEOUT } from "./credential-lock.js";
 import { describeErrorWithCause } from "./network-error.js";
+import { normalizeServerBase } from "./server-origin.js";
 import { tokenUrl, type DeviceTokenResponse } from "./oauth-device-flow.js";
 
 /**
@@ -84,22 +85,6 @@ export interface TokenRefreshRequest {
 /** The refresh transport seam (injectable for tests). */
 export interface TokenRefresher {
   refresh(request: TokenRefreshRequest): Promise<TokenRefreshResult>;
-}
-
-/**
- * Normalize a stored server target to the AS root: trim a trailing slash and a trailing `/mcp` hub
- * segment so `/oauth/token` resolves on the authorization-server root. Mirrors the C#
- * `HttpTokenRefresher.NormalizeBase`.
- */
-export function normalizeServerBase(serverTarget: string | undefined | null): string | null {
-  if (!serverTarget || !serverTarget.trim()) {
-    return null;
-  }
-  let s = serverTarget.trim().replace(/\/+$/, "");
-  if (/\/mcp$/i.test(s)) {
-    s = s.slice(0, s.length - "/mcp".length);
-  }
-  return s;
 }
 
 /**

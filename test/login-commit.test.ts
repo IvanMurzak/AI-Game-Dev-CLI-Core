@@ -993,6 +993,7 @@ describe("a sign-in on another server (DEV-1336)", () => {
     ["https://ai-game.dev", OTHER],
     [undefined, OTHER], // no server: the hosted one
     ["http://localhost:5000", "http://localhost:5001"],
+    ["https://auth.example.com/a", "https://auth.example.com/b"],
   ])("writeFamily replaces a document of %s with one of %s", (from, to) => {
     const store = freshStore(seed(from));
     store.writeFamily("plugin", plugin, { serverTarget: to });
@@ -1002,6 +1003,7 @@ describe("a sign-in on another server (DEV-1336)", () => {
 
   it.each([
     ["https://ai-game.dev/mcp", "https://ai-game.dev"],
+    ["https://ai-game.dev/mcp/p/0123abcd", "https://ai-game.dev"],
     [undefined, "https://ai-game.dev"],
     ["https://AI-Game.dev:443/", "https://ai-game.dev"],
     [OTHER, undefined],
@@ -1009,6 +1011,34 @@ describe("a sign-in on another server (DEV-1336)", () => {
     const store = freshStore(seed(from));
     store.writeFamily("plugin", plugin, to !== undefined ? { serverTarget: to } : {});
     expect(store.read()).toMatchObject({ subject: "usr_A", families: { plugin, agent: { accessToken: "old-a" } } });
+  });
+
+  it.each([
+    ["https://ai-game.dev", ["https://ai-game.dev/oauth/revoke old-r"], "https://ai-game.dev"],
+    [undefined, [], "another server"], // it may not be the hosted one: its token goes nowhere
+  ])("a confirmed switch from %s: the old token is revoked there, never by the injected revoker", async (from, posts, named) => {
+    const posted: string[] = [];
+    const injected: string[] = [];
+    const warnings: string[] = [];
+    const result = await commitToolsOnlyLogin({
+      store: freshStore(seed(from)),
+      clientId: "cli",
+      credentials: { ...plugin, serverTarget: OTHER, subject: "usr_B" },
+      confirmAccountSwitch: () => true,
+      revokeToken: (token) => {
+        injected.push(token);
+        return true;
+      },
+      fetchImpl: (async (url: string | URL | Request, init?: RequestInit) => {
+        posted.push(`${String(url)} ${new URLSearchParams(String(init?.body)).get("token")}`);
+        return new Response(null, { status: 200 });
+      }) as typeof fetch,
+      onWarning: (message) => warnings.push(message),
+    });
+    expect(result.status).toBe("committed");
+    expect(posted).toEqual(posts);
+    expect(injected).toEqual([]);
+    expect(warnings[0]).toBe(`The saved sign-in on ${named} was replaced by this one.`);
   });
 
   it("the same account id on another server replaces too, without a question", async () => {

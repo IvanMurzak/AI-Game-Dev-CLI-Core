@@ -14,8 +14,7 @@ import {
   type MachineTokenFamily,
 } from "./machine-credentials.js";
 import { DEFAULT_PLUGIN_SCOPE, MCP_AGENT_SCOPE } from "./oauth-device-flow.js";
-import { isOfOtherServer, safeOrigin, serverTargetOf } from "./server-origin.js";
-import { normalizeServerBase } from "./token-refresher.js";
+import { isOfOtherServer, normalizeServerBase, safeOrigin, serverTargetOf } from "./server-origin.js";
 import type { TokenExchangeClient } from "./token-exchange.js";
 
 /**
@@ -234,19 +233,23 @@ export async function runAccountSwitchGuard(
   return { kind: "proceed", confirmedSwitch: true, premiseSubject };
 }
 
+/** How long the new sign-in waits for the server of the one it replaced, which may be gone (ms). */
+const OTHER_SERVER_REVOKE_TIMEOUT_MS = 3_000;
+
 /**
  * Revoke every family of `document` (the replaced sign-in), best effort, on the server that issued it. An
- * injected `revokeToken` is bound to the server of the new sign-in, so another server's token never goes through it.
+ * injected `revokeToken` is bound to the server of the new sign-in, so another server's token never goes through
+ * it. A document that names no server may not be of the hosted one: then nothing is sent to another server.
  */
 async function revokeFamilies(
   document: MachineCredentials,
   options: Pick<AccountSwitchGuardOptions, "clientId" | "credentials" | "revokeToken" | "fetchImpl" | "onWarning">,
 ): Promise<void> {
-  const revoke = resolveRevoker({
-    revokeToken: isOfOtherServer(document, options.credentials.serverTarget) ? undefined : options.revokeToken,
-    serverTarget: serverTargetOf(document),
-    fetchImpl: options.fetchImpl,
-  });
+  const revoke = resolveRevoker(
+    isOfOtherServer(document, options.credentials.serverTarget)
+      ? { serverTarget: document.serverTarget, fetchImpl: options.fetchImpl, timeoutMs: OTHER_SERVER_REVOKE_TIMEOUT_MS }
+      : options,
+  );
   // At once: a server that is gone costs one timeout, not one per family.
   await Promise.all(
     Object.values(effectiveFamilies(document)).map(async (family) => {
@@ -269,8 +272,8 @@ export async function revokeReplacedFamilies(
 ): Promise<void> {
   const { replaced, document } = outcome;
   if (!replaced) return;
-  if (isOfOtherServer(replaced, serverTargetOf(document))) {
-    options.onWarning?.(`The saved sign-in on ${safeOrigin(serverTargetOf(replaced)) ?? "another server"} was replaced by this one.`);
+  if (isOfOtherServer(replaced, serverTargetOf(document)) && Object.keys(effectiveFamilies(replaced)).length > 0) {
+    options.onWarning?.(`The saved sign-in on ${safeOrigin(replaced.serverTarget ?? "") ?? "another server"} was replaced by this one.`);
   }
   await revokeFamilies(replaced, options);
 }
@@ -280,6 +283,7 @@ function resolveRevoker(options: {
   credentials?: MachineCredentials;
   serverTarget?: string | undefined;
   fetchImpl?: typeof fetch | undefined;
+  timeoutMs?: number;
 }): RevokeTokenFn {
   if (options.revokeToken) {
     return options.revokeToken;
@@ -293,6 +297,7 @@ function resolveRevoker(options: {
           clientId,
           tokenTypeHint,
           ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
+          ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
         })
       : false;
 }
@@ -630,7 +635,7 @@ export interface DerivePluginFamilyOptions {
    *  - its plugin family's refresh token is still this value (`null`: still no plugin family),
    *    and it holds no `legacy` family (which serves the plugin plane);
    *  - with `expectedSubject`, it names exactly that account (an unknown subject is a change too);
-   *  - with `serverTarget`, it names the same server (the same origin; no server is the hosted one).
+   *  - with `serverTarget`, it names the same server (`/mcp` hub URL ≡ AS root; no server is the hosted one).
    * Otherwise nothing is written: `aborted`/`plugin-changed` (a store naming a different known
    * account stays `subject-changed`), and the just-minted family is revoked best effort. Another tool's fresh plugin sign-in committed during the exchange is
    * therefore never overwritten. Omit (the default) for the login commit's unconditional write.
@@ -695,7 +700,7 @@ function pluginPlaneUnchanged(doc: MachineCredentials, options: DerivePluginFami
  *  - subject changed to a different known account (confirmed switch between holds) ⇒
  *    `aborted`/`subject-changed`;
  *  - the store is of another server than `serverTarget` (a sign-in there between holds, which may name no
- *    account) ⇒ `aborted`/`subject-changed`: this family's tokens would be sent to that server;
+ *    account) ⇒ `aborted`/`subject-changed` (`plugin-changed` with `expectedPluginRefreshToken`): this family's tokens would be sent to that server;
  *  - store gone (machine-wide sign-out, F6) ⇒ `aborted`/`store-missing` — a signed-out machine
  *    is NEVER signed back in by recreating its store;
  *  - store unreadable ⇒ `aborted`/`store-unreadable` — never overwritten by this path (04 §1);
