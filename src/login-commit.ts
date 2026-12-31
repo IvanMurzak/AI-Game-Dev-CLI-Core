@@ -14,6 +14,7 @@ import {
   type MachineTokenFamily,
 } from "./machine-credentials.js";
 import { DEFAULT_PLUGIN_SCOPE, MCP_AGENT_SCOPE } from "./oauth-device-flow.js";
+import { isOfOtherServer, safeOrigin, serverTargetOf } from "./server-origin.js";
 import { normalizeServerBase } from "./token-refresher.js";
 import type { TokenExchangeClient } from "./token-exchange.js";
 
@@ -233,12 +234,17 @@ export async function runAccountSwitchGuard(
   return { kind: "proceed", confirmedSwitch: true, premiseSubject };
 }
 
-/** Revoke every family of `document` (the old account's, on a confirmed switch), best effort. */
+/**
+ * Revoke every family of `document` (the replaced sign-in), best effort, on the server that issued it. An
+ * injected `revokeToken` is bound to the server of the new sign-in, so another server's token never goes through it.
+ */
 async function revokeFamilies(
   document: MachineCredentials,
   options: Pick<AccountSwitchGuardOptions, "clientId" | "credentials" | "revokeToken" | "fetchImpl" | "onWarning">,
 ): Promise<void> {
-  const revoke = resolveRevoker(options);
+  const serverTarget = serverTargetOf(document);
+  const otherServer = options.credentials.serverTarget !== undefined && isOfOtherServer(document, options.credentials.serverTarget);
+  const revoke = resolveRevoker({ ...options, serverTarget, ...(otherServer ? { revokeToken: undefined } : {}) });
   for (const family of Object.values(effectiveFamilies(document))) {
     const token = family?.refreshToken;
     if (!token) continue;
@@ -248,7 +254,7 @@ async function revokeFamilies(
 }
 
 /**
- * After a successful {@link commitFamilyUnderHold}: revoke what a confirmed switch replaced (best effort). Only
+ * After a successful {@link commitFamilyUnderHold}: revoke the sign-in it replaced (best effort). Only
  * now, with the new sign-in on disk: a process that dies in between leaves an old token valid until it expires,
  * never a saved sign-in the server refuses.
  */
@@ -256,7 +262,12 @@ export async function revokeReplacedFamilies(
   outcome: Extract<FamilyCommitOutcome, { committed: true }>,
   options: Pick<AccountSwitchGuardOptions, "clientId" | "credentials" | "revokeToken" | "fetchImpl" | "onWarning">,
 ): Promise<void> {
-  if (outcome.replaced) await revokeFamilies(outcome.replaced, options);
+  const { replaced, document } = outcome;
+  if (!replaced) return;
+  if (isOfOtherServer(replaced, serverTargetOf(document))) {
+    options.onWarning?.(`The saved sign-in on ${safeOrigin(serverTargetOf(replaced)) ?? "another server"} was replaced by this one.`);
+  }
+  await revokeFamilies(replaced, options);
 }
 
 function resolveRevoker(options: {
@@ -347,7 +358,8 @@ function safeReadState(store: MachineCredentialStore): StoreRead {
  *    evaluation (or the confirm dialog) and the write hold; re-run the commit so the guard
  *    re-evaluates against the CURRENT store.
  *  - `subject-changed` — a confirmed account switch landed between the two commit holds; the
- *    derived family belongs to the OLD account and was not written.
+ *    derived family belongs to the OLD account and was not written. Also when a sign-in on another
+ *    server landed there.
  *  - `store-missing` — a machine-wide sign-out (F6) landed between the holds; the store is
  *    deliberately NOT recreated (a signed-out machine stays signed out).
  *  - `store-unreadable` — the store turned unreadable at the write hold; it is never overwritten
@@ -382,7 +394,10 @@ export interface StoreUnreadableUnderHold {
 
 /** Outcome of {@link commitFamilyUnderHold}: written, or the guard premise no longer held (or could not be checked). */
 export type FamilyCommitOutcome =
-  /** `replaced`: the old account's document a confirmed switch replaced, for its best-effort revocation. */
+  /**
+   * `replaced`: the document of the old account (a confirmed switch) or of another server that this write
+   * replaced, for its best-effort revocation.
+   */
   | { committed: true; document: MachineCredentials; replaced?: MachineCredentials }
   | ({ committed: false; reason: "guard-premise-changed" } & StoreUnreadableUnderHold);
 
@@ -400,6 +415,7 @@ export type FamilyCommitOutcome =
  *    explicit-login `replaceUnreadable` semantic is preserved (04 §1), except for a read that timed
  *    out: that store is not damaged, and two more calls to a codec that does not answer would hold the
  *    lock up to `LOCK_STALE_MS`. It throws {@link MachineCredentialStoreUnwritableError}, as the write would.
+ *    A store of another server is replaced, not merged ({@link MachineCredentialStore.writeFamily}).
  *
  * On `committed: false` the caller returns `guard-premise-changed` and the surface re-runs its
  * commit — the guard then re-evaluates against the new store state.
@@ -442,6 +458,7 @@ export async function commitFamilyUnderHold(params: FamilyCommitParams): Promise
         ...(params.subject !== undefined ? { subject: params.subject } : {}),
         replaceUnreadable: true, // explicit re-authorization owns the store (04 §1)
       }),
+      ...(stored && params.serverTarget !== undefined && isOfOtherServer(stored, params.serverTarget) ? { replaced: stored } : {}),
     };
   });
 }
@@ -677,6 +694,8 @@ function pluginPlaneUnchanged(doc: MachineCredentials, options: DerivePluginFami
  * commit's expectations, or the write is refused as a result (never a throw):
  *  - subject changed to a different known account (confirmed switch between holds) ⇒
  *    `aborted`/`subject-changed`;
+ *  - the store is of another server than `serverTarget` (a sign-in there between holds, which may name no
+ *    account) ⇒ `aborted`/`subject-changed`: this family's tokens would be sent to that server;
  *  - store gone (machine-wide sign-out, F6) ⇒ `aborted`/`store-missing` — a signed-out machine
  *    is NEVER signed back in by recreating its store;
  *  - store unreadable ⇒ `aborted`/`store-unreadable` — never overwritten by this path (04 §1);
@@ -750,6 +769,9 @@ export async function derivePluginFamily(
       // Compare-and-swap: checked and written under this one hold, so no lock-honoring writer
       // (another process included) can land between the check and the write.
       return { ok: false, reason: "plugin-changed" };
+    }
+    if (options.serverTarget !== undefined && isOfOtherServer(state.credentials, options.serverTarget)) {
+      return { ok: false, reason: "subject-changed" };
     }
     try {
       return {

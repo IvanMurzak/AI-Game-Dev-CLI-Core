@@ -4,7 +4,6 @@ import * as path from "node:path";
 
 import { writeFileAtomicSync } from "./atomic-file.js";
 import type { LoginRequiredError, MachineCredentialProvider } from "./credential-provider.js";
-import { DEFAULT_CLOUD_BASE_URL } from "./enroll.js";
 import { inTurn } from "./lock-turns.js";
 import {
   DPAPI_HOST_REMEDY,
@@ -18,7 +17,10 @@ import {
 } from "./machine-credentials.js";
 import { errorMessage } from "./network-error.js";
 import { decodeJwtSubject } from "./oauth-device-flow.js";
+import { issuerOrigin, safeOrigin, serverTargetOf } from "./server-origin.js";
 import { isSignInReadTimeout } from "./sign-in-store.js";
+
+export { issuerOrigin };
 
 /**
  * **Project keys** (project-keys contract §1/§2/§6) — a NON-expiring, revocable credential strictly
@@ -165,22 +167,6 @@ function normalizePin(pin: string): string {
   const lower = pin.toLowerCase();
   if (!PIN_RE.test(lower)) throw new Error(`invalid project pin "${pin}"`);
   return lower;
-}
-
-/**
- * The WHATWG origin of an absolute http(s) issuer URL (`HTTPS://AI-Game.DEV:443/mcp` →
- * `https://ai-game.dev`). Throws for anything else — empty, relative, scheme-less or non-http(s)
- * (golden `invalidIssuers`).
- */
-export function issuerOrigin(issuer: string): string {
-  let url: URL;
-  try {
-    url = new URL(issuer.trim());
-  } catch {
-    throw new Error(`invalid issuer "${issuer}"`);
-  }
-  if (url.protocol !== "https:" && url.protocol !== "http:") throw new Error(`invalid issuer "${issuer}"`);
-  return url.origin;
 }
 
 /** The cache entry name: `<issuerOrigin>#<pin>` (contract §6). Throws on an invalid issuer/pin. */
@@ -682,21 +668,12 @@ async function currentLogin(credentials: MachineCredentialProvider, issuer: stri
  * stored `subject`: a login saved during a refresh can leave the old account's renewed token beside its own `subject`.
  */
 function loginOf(document: MachineCredentials, issuer: string, token: string | undefined): LoginState {
-  const target = typeof document.serverTarget === "string" && document.serverTarget ? document.serverTarget : DEFAULT_CLOUD_BASE_URL;
   const origin = issuerOrigin(issuer);
-  const targetOrigin = safeOrigin(target);
+  const targetOrigin = safeOrigin(serverTargetOf(document));
   if (targetOrigin !== origin) {
     return { kind: "no-login", reason: `the machine credential belongs to ${targetOrigin ?? "another server"}, not ${origin}` };
   }
   if (!token) return { kind: "no-login", reason: "not signed in" };
   const sub = decodeJwtSubject(token) || (typeof document.subject === "string" && document.subject);
   return { kind: "ok", sub: sub || undefined };
-}
-
-function safeOrigin(url: string): string | undefined {
-  try {
-    return issuerOrigin(url);
-  } catch {
-    return undefined;
-  }
 }
