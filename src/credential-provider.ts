@@ -316,6 +316,18 @@ type RefreshOutcome =
   | { kind: "unreadable"; error: MachineCredentialStoreUnreadableError }
   | { kind: "failed"; reason: string; transient?: boolean };
 
+/**
+ * How the last refresh of a family failed, or (`busy`, for all families) the last wait for the lock, and when that
+ * call ended: a call that waited for it meanwhile fails the same way. The `_lastAttempt` of a provider does not do
+ * for that: it counts from the start of a request, so after a timeout it holds back nothing. By lock object, like
+ * the turns: providers that share one wait for each other.
+ */
+type LastFailures = Map<
+  CredentialFamilyName | "busy",
+  { endedAt: number; refreshToken: string | undefined; outcome: RefreshOutcome }
+>;
+const lastFailuresByLock = new WeakMap<object, LastFailures>();
+
 const STORE_READ_FAILED: RefreshOutcome = { kind: "failed", reason: "reading the machine credential store failed" };
 
 export class MachineCredentialProvider {
@@ -349,12 +361,6 @@ export class MachineCredentialProvider {
     { refreshToken: string; clientId: string }
   >();
   private _lastFailureReason: string | undefined;
-  /**
-   * How the last refresh of a family failed, or (`busy`, for all families) the last wait for the lock, and when
-   * that call ended: a call that waited for it meanwhile fails the same way. {@link _lastAttempt} counts from
-   * the start of a request, so after a timeout it would hold back nothing.
-   */
-  private readonly _lastFailures = new Map<CredentialFamilyName | "busy", { endedAt: number; outcome: RefreshOutcome }>();
 
   constructor(
     store: MachineCredentialStore,
@@ -501,6 +507,8 @@ export class MachineCredentialProvider {
     retryTransient: (family: MachineTokenFamily) => boolean,
   ): Promise<RefreshOutcome> {
     const queuedAt = performance.now();
+    const lastFailures: LastFailures = lastFailuresByLock.get(this._lock) ?? new Map();
+    lastFailuresByLock.set(this._lock, lastFailures);
     const outcome = await inTurn(this._lock, async (waited): Promise<RefreshOutcome> => {
       let { name, family } = resolved;
       let renewed: RefreshOutcome | undefined;
@@ -517,9 +525,9 @@ export class MachineCredentialProvider {
           if (!this.isExpired(now.family)) renewed = adopted; // short-lived: good enough when no newer one comes
         }
         ({ name, family } = now);
-        failure = [this._lastFailures.get(name), this._lastFailures.get("busy")].find(
-          (last) => last !== undefined && last.endedAt >= queuedAt,
-        )?.outcome;
+        const [own, busy] = [lastFailures.get(name), lastFailures.get("busy")];
+        if (own && own.endedAt >= queuedAt && own.refreshToken === family.refreshToken) failure = own.outcome;
+        else if (busy && busy.endedAt >= queuedAt) failure = busy.outcome;
       }
       if (failure === undefined) {
         const own = await this.refreshFamily(name, family, reads, { retryTransient: retryTransient(family) });
@@ -527,7 +535,11 @@ export class MachineCredentialProvider {
         failure = own;
         // Not when the caller aborted: that is its own end, and the cooldown of what it sent (rule 6) holds anyway.
         if (own.kind === "busy" || (own.kind === "failed" && !(own.transient && reads.signal?.aborted))) {
-          this._lastFailures.set(own.kind === "busy" ? "busy" : name, { endedAt: performance.now(), outcome: own });
+          lastFailures.set(own.kind === "busy" ? "busy" : name, {
+            endedAt: performance.now(),
+            refreshToken: family.refreshToken,
+            outcome: own,
+          });
         }
       }
       return renewed ?? failure;
@@ -862,9 +874,11 @@ export class MachineCredentialProvider {
     return detail;
   }
 
-  /** What the call rejects with: the reason of `signal` when it ended the refresh, unless the server had answered. */
+  /** What the call rejects with: the reason of an aborted `signal`, unless there is a verdict on the sign-in. */
   private failureToError(outcome: RefreshOutcome, signal: AbortSignal | undefined): unknown {
-    if (signal?.aborted && outcome.kind === "failed" && outcome.transient) return signal.reason;
+    if (signal?.aborted && (outcome.kind === "busy" || (outcome.kind === "failed" && outcome.transient))) {
+      return signal.reason;
+    }
     switch (outcome.kind) {
       case "busy":
         return outcome.error;

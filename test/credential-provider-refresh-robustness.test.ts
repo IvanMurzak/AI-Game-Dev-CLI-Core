@@ -445,6 +445,33 @@ describe("overlapping calls on one provider run one after another (DEV-1327)", (
     expect(refresher.calls).toHaveLength(1);
   });
 
+  it("nor does the other provider on that lock send again when the first one failed", async () => {
+    const store = freshStore(collapsedV1());
+    const lock = new MachineCredentialLock(store.baseDirectory);
+    const refresher = scriptedRefresher(() => NETWORK_DOWN);
+    const [p, q] = [provider(store, refresher, { lock }), provider(store, refresher, { lock })];
+    const results = await Promise.allSettled([p.getAccessToken(), q.getAccessToken()]);
+    expect(results.map((r) => r.status)).toEqual(["rejected", "rejected"]);
+    expect(refresher.calls).toHaveLength(2); // the attempt of the first and its prompt retry
+  });
+
+  it("the failure of a sign-in that was replaced meanwhile is not that of the new one", async () => {
+    const store = freshStore(collapsedV1());
+    const lock = new MachineCredentialLock(store.baseDirectory);
+    const { calls, refresher, sent } = manualRefresher();
+    const first = provider(store, refresher, { lock }).getAccessToken().catch((err: unknown) => err);
+    await sent(1);
+    const second = provider(store, refresher, { lock }).getAccessToken();
+    await settle();
+    store.write({ ...collapsedV1(), accessToken: "other-a", refreshToken: "other-r" }); // expired as well
+    calls[0]!.answer({ ok: false, reason: "invalid_request" });
+    await sent(2);
+    expect(calls[1]!.refreshToken).toBe("other-r");
+    calls[1]!.answer(ROTATED);
+    expect(await second).toBe("fresh-a");
+    expect(await first).toBeInstanceOf(LoginRequiredError);
+  });
+
   it("a call that waited for a failure fails the same way and sends nothing, even when the cooldown has passed", async () => {
     let now = NOW;
     const store = freshStore(collapsedV1());
@@ -628,6 +655,19 @@ describe("a refresh the caller aborted (DEV-1327)", () => {
     await expect(p.getAccessToken({ signal: AbortSignal.abort(new Error("the user left")) })).rejects.toThrow("the user left");
     expect(refresher.calls).toHaveLength(0);
     expect(await p.getAccessToken()).toBe("fresh-a");
+  });
+
+  it("aborted while another process holds the lock, it rejects with the reason, not with busy", async () => {
+    const store = freshStore(collapsedV1());
+    const other = new MachineCredentialLock(store.baseDirectory);
+    await other.acquire();
+    const refresher = scriptedRefresher(() => ROTATED);
+    const controller = new AbortController();
+    const call = provider(store, refresher).getAccessToken({ signal: controller.signal });
+    setTimeout(() => controller.abort(new Error("the user left")), 30);
+    await expect(call).rejects.toThrow("the user left");
+    other.release();
+    expect(refresher.calls).toHaveLength(0);
   });
 
   it("a call that waited for an aborted one keeps to the cooldown", async () => {

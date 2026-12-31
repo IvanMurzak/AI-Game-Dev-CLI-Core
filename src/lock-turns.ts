@@ -4,8 +4,9 @@ import type { MachineCredentialLock } from "./credential-lock.js";
 
 /**
  * Turns on one lock object within this process. A `MachineCredentialLock` keeps other processes out, but it is
- * not reentrant: independent callers that share the object (overlapping refreshes of one provider, a project
- * key being cached) would meet its error, so they line up here first.
+ * not reentrant: independent callers that share the object would meet its error. Those that do share a provider's
+ * lock line up here first: its refreshes and the project-key cache. Anything else that takes the provider's lock
+ * directly (a login commit has its own by default) still gets the error while a refresh holds it.
  */
 
 /** A lock object is in here while a turn on it runs; the value is who waits for the next one. */
