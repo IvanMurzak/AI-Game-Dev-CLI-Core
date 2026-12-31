@@ -302,18 +302,21 @@ describe("lock protocol — mandated real-subprocess plants (04 §5)", () => {
           expect(enters).toHaveLength(WAITERS);
           expect(exits).toHaveLength(WAITERS);
 
-          // Negative half: no two [ENTER, EXIT] critical sections overlap.
+          // Negative half: no two critical sections overlap. A section ends at INTACT, the last event
+          // written while the lock is held: EXIT follows the release, so the next waiter's ENTER can
+          // rightly come before it.
+          const held = events.filter((e) => e.tag === "INTACT");
           const sections = enters
             .map((enter) => ({
               enter,
-              exit: exits.find((exit) => exit.pid === enter.pid),
+              end: held.find((e) => e.pid === enter.pid),
             }))
             .sort((a, b) => a.enter.t - b.enter.t);
           for (const section of sections) {
-            expect(section.exit).toBeDefined();
+            expect(section.end).toBeDefined();
           }
           for (let i = 1; i < sections.length; i += 1) {
-            expect((sections[i - 1]?.exit?.t ?? Number.NaN) <= (sections[i]?.enter.t ?? Number.NaN)).toBe(
+            expect((sections[i - 1]?.end?.t ?? Number.NaN) <= (sections[i]?.enter.t ?? Number.NaN)).toBe(
               true,
             );
           }

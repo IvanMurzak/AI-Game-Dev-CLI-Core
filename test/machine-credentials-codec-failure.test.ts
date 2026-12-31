@@ -197,7 +197,7 @@ printf "%s" "$AIGD_DPAPI_IN"
     mode("work");
     expect(store.read()?.families?.agent?.refreshToken).toBe("b-r");
     expect((await commit()).status).toBe("partial");
-    expect(revokeToken.mock.calls).toEqual([["b-r", "b-client", "refresh_token"]]);
+    expect(revokeToken.mock.calls).toEqual([["b-r", "b-client", "refresh_token", undefined]]);
   });
 
   it("a plain login whose read under the lock times out writes nothing and gives the lock up after that one call", async () => {

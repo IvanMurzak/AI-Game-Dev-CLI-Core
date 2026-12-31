@@ -9,6 +9,14 @@ MINOR component is the breaking-capable one (caret consumers on `^0.3.0` do not 
 
 ## Unreleased
 
+### Fixed — a revoker given to a sign-out learns which server the saved tokens are of (minor, DEV-1337)
+
+- `signOutMachineWide` gave every saved token to an injected `revokeToken` without its server, so a surface that uses one
+  server sent it the tokens of another. `RevokeTokenFn` has a fourth, optional argument, `serverTarget`: the server that
+  issued the token, absent when the saved sign-in names none. The login commits pass it too.
+- **A surface that injects a revoker must send the token there to benefit.** A revoker with three parameters still
+  type-checks and works as before; without one, tokens already went to their own server.
+
 ### Fixed — a sign-in on another server no longer relabels the saved tokens of the old one (minor, DEV-1336)
 
 - The saved sign-in has one server for all its tokens. A sign-in on another server that named no account (an enroll
