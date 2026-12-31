@@ -126,6 +126,34 @@ describe("RFC 8628 §3.5 — polling interval", () => {
     expect(h.delays[0]).toBe(10_000);
   });
 
+  it("honours a server interval shorter than the default", async () => {
+    const h = harness([{ error: "slow_down" }, { access_token: makeJwt("u1") }], { ...AUTHORIZE, interval: 1 });
+    await deviceLogin(baseOptions(h));
+    expect(h.delays).toEqual([1000, 6000]);
+  });
+
+  it("never polls more often than once a second", async () => {
+    const h = harness([{ access_token: makeJwt("u1") }], { ...AUTHORIZE, interval: 0.01 });
+    await deviceLogin(baseOptions(h));
+    expect(h.delays).toEqual([1000]);
+  });
+
+  it.each([0, -1, null, "soon"])("treats the unusable server interval %j as none given", async (interval) => {
+    const authorize = { ...AUTHORIZE, interval } as DeviceAuthorizeResponse;
+    const h = harness([{ access_token: makeJwt("u1") }], authorize);
+    await deviceLogin(baseOptions(h));
+    expect(h.delays).toEqual([DEFAULT_POLL_INTERVAL_MS]);
+  });
+
+  it("defaultPollIntervalMs applies only when the server gives no interval", async () => {
+    const without = harness([{ access_token: makeJwt("u1") }], { ...AUTHORIZE, interval: undefined });
+    await deviceLogin(baseOptions(without, { defaultPollIntervalMs: 2000 }));
+    expect(without.delays).toEqual([2000]);
+    const given = harness([{ access_token: makeJwt("u1") }], { ...AUTHORIZE, interval: 1 });
+    await deviceLogin(baseOptions(given, { defaultPollIntervalMs: 2000 }));
+    expect(given.delays).toEqual([1000]);
+  });
+
   it("slow_down bumps the interval by 5s", async () => {
     const h = harness([{ error: "slow_down" }, { access_token: makeJwt("u1") }]);
     await deviceLogin(baseOptions(h));
@@ -144,7 +172,7 @@ describe("RFC 8628 §3.5 — polling interval", () => {
     expect(h.delays).toEqual([5000, 10_000, 15_000]);
   });
 
-  it("slow_down bumps from the server interval, not the floor, and persists for later polls", async () => {
+  it("slow_down bumps from the server interval, not the default, and persists for later polls", async () => {
     const h = harness(
       [{ error: "slow_down" }, { error: "authorization_pending" }, { access_token: makeJwt("u1") }],
       { ...AUTHORIZE, interval: 8 },

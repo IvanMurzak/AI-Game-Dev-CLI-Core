@@ -12,7 +12,7 @@ import { describeAuthNetworkError } from "./network-error.js";
  *
  * The RFC 8628 client-MUSTs (design 02 T1, §3.3 / §3.5) are codified here and unit-tested:
  *   - the caller is handed BOTH the `user_code` AND the `verification_uri` to display (§3.3);
- *   - the poll interval defaults to 5s and honours a larger server `interval` (§3.5);
+ *   - the server's `interval` is honoured, shorter or longer than 5s; without one it is 5s (§3.5);
  *   - a `slow_down` error bumps the interval by 5s (§3.5);
  *   - `authorization_pending` keeps polling; `expired_token` / `access_denied` stop cleanly.
  *
@@ -67,6 +67,9 @@ export const MCP_AGENT_SCOPE = "mcp:agent";
 
 /** RFC 8628 §3.5 default polling interval when the server does not specify one (5 seconds). */
 export const DEFAULT_POLL_INTERVAL_MS = 5000;
+
+/** The shortest polling interval accepted from a server (1 second). */
+const MIN_POLL_INTERVAL_MS = 1000;
 
 /** RFC 8628 §3.5 amount the polling interval grows by on each `slow_down` (5 seconds). */
 export const SLOW_DOWN_INCREMENT_MS = 5000;
@@ -237,7 +240,7 @@ export interface DeviceLoginOptions {
   delay?: (ms: number, signal?: AbortSignal) => Promise<void>;
   /** Injectable clock (ms since epoch); defaults to `Date.now`. For deadline tests. */
   now?: () => number;
-  /** Default poll interval floor (ms); defaults to {@link DEFAULT_POLL_INTERVAL_MS}. */
+  /** Poll interval (ms) when the server gives none, used as given; defaults to {@link DEFAULT_POLL_INTERVAL_MS}. */
   defaultPollIntervalMs?: number;
   /** Cancellation. */
   signal?: AbortSignal;
@@ -292,9 +295,12 @@ export async function deviceLogin(options: DeviceLoginOptions): Promise<DeviceLo
 
     options.onPolling?.();
 
-    // §3.5: honour the server interval, floored at the default (5s); slow_down bumps it by 5s.
-    const floorMs = options.defaultPollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
-    let intervalMs = Math.max((auth.interval ?? 0) * 1000, floorMs);
+    // §3.5: the server's interval, or the default (5s) when it gives none; slow_down bumps it by 5s.
+    const serverIntervalMs = Number(auth.interval) * 1000;
+    let intervalMs =
+      serverIntervalMs > 0
+        ? Math.max(serverIntervalMs, MIN_POLL_INTERVAL_MS)
+        : (options.defaultPollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS);
 
     const lifetimeSeconds = auth.expires_in > 0 ? auth.expires_in : DEFAULT_DEVICE_CODE_LIFETIME_SECONDS;
     const deadline = now() + lifetimeSeconds * 1000;

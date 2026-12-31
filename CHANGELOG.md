@@ -9,6 +9,15 @@ MINOR component is the breaking-capable one (caret consumers on `^0.3.0` do not 
 
 ## Unreleased
 
+### Changed — `deviceLogin` polls at the interval the server gives, also below 5 s (minor, DEV-1319)
+
+- An `interval` shorter than 5 s was raised to 5 s, so a server that grants at once still cost 5 s. It is now used as given,
+  but never below 1 s. Without a usable `interval` (absent, zero, negative, not a number) it is 5 s as before.
+  ai-game.dev gives 5 s, so sign-ins there poll as before.
+- `defaultPollIntervalMs` is the interval for a server that gives none; it was a floor under the server's value.
+
+## 0.15.0 — 2026-12-31
+
 ### Added — a refusal until the new Terms are accepted has its own code and exit 4 (minor, DEV-1210)
 
 - `ExitCode.LegalAcceptanceRequired` (4) and the `ToolFailureCode` `LEGAL_ACCEPTANCE_REQUIRED`: `classifyHttpFailure` and
