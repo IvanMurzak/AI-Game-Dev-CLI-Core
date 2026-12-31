@@ -13,10 +13,10 @@ MINOR component is the breaking-capable one (caret consumers on `^0.3.0` do not 
 
 - `getOrMintProjectKey` and `regenerateProjectKey` checked the account and the server of the saved sign-in once, at the
   start. When someone signed in as another account before the mint or its retry after a 401, the key of the new account was
-  cached as the old account's, and a regenerate revoked the old account's key with the new account's token. After a
-  sign-in on another server, that server's token was sent to this issuer.
+  cached as the old account's, and a regenerate asked to revoke the old account's key with the new account's token, which
+  revokes nothing, without a warning. After a sign-in on another server, that server's token was sent to this issuer.
 - The account and the server now come from the same saved sign-in as the token, each time. The key is cached as the account
-  that minted it, only that account's previous key is revoked, and a sign-in on another server gives `no-login`.
+  that minted it (the `sub` of the token, else the stored `subject`), only that account's previous key is revoked, and a sign-in on another server gives `no-login`.
 - New: `MachineCredentialProvider.getCredentials`, which is `getAccessToken` that returns the document the token comes from.
 
 ### Fixed — a second 401 with the same old token no longer fails as "sign in again" (minor, DEV-1331)

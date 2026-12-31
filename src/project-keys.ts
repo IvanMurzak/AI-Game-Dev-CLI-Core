@@ -556,7 +556,7 @@ async function resolveProjectKey(options: GetOrMintProjectKeyOptions, forceMint:
     }
     // Another account or server may be signed in since the last read, so `login` always comes from the document
     // that holds the token: a token of another server is not sent, and the key belongs to the account that minted it.
-    let login = loginOf(current, options.issuer);
+    let login = loginOf(current, options.issuer, current.accessToken);
     if (login.kind === "no-login") return login;
     let request: ProjectKeyMintRequest = {
       issuer: options.issuer,
@@ -580,7 +580,7 @@ async function resolveProjectKey(options: GetOrMintProjectKeyOptions, forceMint:
         if (isSignInReadTimeout(err)) return noLogin(errorMessage(err), "timeout");
       }
       if (refreshed?.accessToken) {
-        login = loginOf(refreshed, options.issuer);
+        login = loginOf(refreshed, options.issuer, refreshed.accessToken);
         if (login.kind === "no-login") return login;
         request = { ...request, accessToken: refreshed.accessToken };
         minted = await transport.mint(request);
@@ -670,26 +670,26 @@ async function currentLogin(credentials: MachineCredentialProvider, issuer: stri
   }
   // A document of `null` parses, and holds no sign-in.
   if (state.status === "missing" || !state.credentials) return { kind: "no-login", reason: "not signed in" };
-  return loginOf(state.credentials, issuer);
+  const families = effectiveFamilies(state.credentials);
+  const token = (families.agent ?? families.plugin ?? families.legacy)?.accessToken;
+  return loginOf(state.credentials, issuer, token);
 }
 
 /**
- * The account `document` holds for `issuer`. The credential must have been issued BY this issuer (its
+ * The account of `token`, which `document` holds for `issuer`. The credential must have been issued BY this issuer (its
  * `serverTarget` origin; absent ⇒ the hosted default) — presenting another server's access token here
- * would leak it, so a mismatch is `no-login`. The account `sub` is the stored `subject`, else the `sub`
- * claim of the agent/plugin/legacy access token.
+ * would leak it, so a mismatch is `no-login`. The account is the `sub` claim of the token, else the
+ * stored `subject`: a login saved during a refresh can leave the old account's renewed token beside its own `subject`.
  */
-function loginOf(document: MachineCredentials, issuer: string): LoginState {
+function loginOf(document: MachineCredentials, issuer: string, token: string | undefined): LoginState {
   const target = typeof document.serverTarget === "string" && document.serverTarget ? document.serverTarget : DEFAULT_CLOUD_BASE_URL;
   const origin = issuerOrigin(issuer);
   const targetOrigin = safeOrigin(target);
   if (targetOrigin !== origin) {
     return { kind: "no-login", reason: `the machine credential belongs to ${targetOrigin ?? "another server"}, not ${origin}` };
   }
-  const families = effectiveFamilies(document);
-  const token = (families.agent ?? families.plugin ?? families.legacy)?.accessToken;
   if (!token) return { kind: "no-login", reason: "not signed in" };
-  const sub = (typeof document.subject === "string" && document.subject) || decodeJwtSubject(token);
+  const sub = decodeJwtSubject(token) || (typeof document.subject === "string" && document.subject);
   return { kind: "ok", sub: sub || undefined };
 }
 
