@@ -15,7 +15,8 @@ MINOR component is the breaking-capable one (caret consumers on `^0.3.0` do not 
   the first had renewed it: it failed with "refresh already attempted for this family within the current skew window",
   although a good token was saved. `refresh` now takes `rejectedAccessToken`, the token the server refused. When another
   one is saved by now, also by another process, the call returns it without a request, even without a refresh token. One
-  about to expire is renewed first, and returned when that fails; an expired one is only renewed.
+  about to expire is renewed first, and returned when that fails; an expired one is only renewed. A token another process
+  saves while the renewal of the rejected one fails is returned too.
 - **Callers must pass the option to benefit**; without it `refresh` works as before. The new token rejected too still
   counts for the limit of one refresh per 60 s.
 - The new type `CredentialRefreshOptions` is `CredentialCallOptions` plus that option; `getAccessToken` does not take it.

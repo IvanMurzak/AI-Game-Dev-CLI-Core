@@ -488,8 +488,9 @@ export class MachineCredentialProvider {
    * a read that timed out. `signal` works as there.
    *
    * With `rejectedAccessToken`, a different token that is already saved is returned without a request, also when
-   * its family has no refresh token. One about to expire is renewed first, and returned when that fails for any
-   * reason but an abort (a dead family or a busy lock too), if it is still the saved one. An expired one never is.
+   * its family has no refresh token. One about to expire is renewed first. When a renewal fails for any reason but
+   * an abort (a dead family or a busy lock too), the different token saved by then is returned, or the one read
+   * first when the store cannot be read any more. An expired one never is.
    */
   async refresh(
     options: CredentialRefreshOptions = {},
@@ -514,8 +515,9 @@ export class MachineCredentialProvider {
       return this.servedDocument(outcome.document, outcome.family);
     }
     // As in getAccessToken, a token that still works is better than an error; but an aborted refresh() rejects.
-    if (alreadyRenewed(resolved.family) && !options.signal?.aborted) {
-      // Read again (an unchanged file costs nothing): the user may have signed out or in as another one meanwhile.
+    if (rejected && !options.signal?.aborted) {
+      // Read again (an unchanged file costs nothing): another process may have renewed it meanwhile, or the user
+      // signed out or in as another one.
       const state = await this.readAgain(reads);
       // Not readable now: go by what this call read first.
       const latest = state === null || state.status === "unreadable" ? current : state.status === "ok" ? state.credentials : null;

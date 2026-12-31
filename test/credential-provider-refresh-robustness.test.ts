@@ -847,6 +847,28 @@ describe("refresh() told which token the server rejected (DEV-1331)", () => {
     expect(await during((store) => store.write(other))).toMatchObject({ accessToken: "other-a", refreshToken: "other-r" });
   });
 
+  it("a token another process saves while the refresh of the rejected one fails is returned", async () => {
+    const store = freshStore(collapsedV1());
+    const refresher = scriptedRefresher(() => {
+      store.write(renewed(3_600_000));
+      return { ok: false, reason: "invalid_client" };
+    });
+    expect((await provider(store, refresher).refresh(REJECTED)).accessToken).toBe("new-a");
+    expect(refresher.calls).toHaveLength(1);
+  });
+
+  it("a store that becomes unreadable while the refresh fails: the other token read first is returned, never the rejected one", async () => {
+    const breaking = (doc: MachineCredentials) => {
+      const store = freshStore(doc);
+      return provider(store, scriptedRefresher(() => {
+        fs.writeFileSync(store.credentialsPath, "not a credential file");
+        return NETWORK_DOWN;
+      })).refresh(REJECTED);
+    };
+    expect((await breaking(renewed(30_000))).accessToken).toBe("new-a");
+    await expect(breaking(collapsedV1())).rejects.toThrow();
+  });
+
   it("a token that expires while its refresh fails is not returned", async () => {
     let now = NOW;
     const refresher = scriptedRefresher(() => {
