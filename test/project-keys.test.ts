@@ -673,7 +673,7 @@ describe("getOrMintProjectKey — the §6 get-or-mint rule", () => {
         return withLock(action);
       };
     }
-    const EXPIRING = { accessToken: AGENT_TOKEN, refreshToken: "rt-old", expiresAt: new Date(Date.now() + 5_000).toISOString() };
+    const EXPIRING = { accessToken: AGENT_TOKEN, refreshToken: "rt-old", expiresAt: new Date(Date.now() + 30_000).toISOString(), clientId: "agd-app" };
 
     it.each([
       { what: "account", next: BOB, kind: "ok", minted: [BOB.accessToken], cachedAs: "usr_bob" },
