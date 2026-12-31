@@ -127,11 +127,18 @@ export function evaluateAccountSwitch(
   return { kind: "confirm-required", storedSubject, newSubject };
 }
 
-/** Best-effort revocation seam used by the commit/sign-out flows (injectable for tests/surfaces). */
+/**
+ * Best-effort revocation seam used by the commit/sign-out flows (injectable for tests/surfaces).
+ *
+ * `serverTarget` is the server that issued the token; absent when the saved sign-in names none. A sign-out
+ * ({@link signOutMachineWide}) revokes whatever is saved, so its token may be of another server than the surface
+ * uses: send it to `serverTarget`, never to a fixed server.
+ */
 export type RevokeTokenFn = (
   token: string,
   clientId: string,
   tokenTypeHint: "refresh_token" | "access_token",
+  serverTarget?: string,
 ) => boolean | Promise<boolean>;
 
 /** Options for {@link runAccountSwitchGuard} — the shared D6/F7 guard runner for login surfaces. */
@@ -218,7 +225,7 @@ export async function runAccountSwitchGuard(
     // F7.2 decline: revoke the JUST-MINTED family (best effort) and abort; F untouched.
     const minted = credentials.refreshToken ?? credentials.accessToken;
     if (minted) {
-      await tryRevoke(revoke, minted, options.clientId, credentials.refreshToken ? "refresh_token" : "access_token", options.onWarning);
+      await tryRevoke(revoke, minted, options.clientId, credentials.refreshToken ? "refresh_token" : "access_token", credentials.serverTarget, options.onWarning);
     }
     return { kind: "declined", storedSubject: decision.storedSubject, newSubject: decision.newSubject };
   }
@@ -256,7 +263,7 @@ async function revokeFamilies(
       const token = family?.refreshToken;
       if (!token) return;
       const familyClientId = typeof family.clientId === "string" && family.clientId ? family.clientId : options.clientId;
-      await tryRevoke(revoke, token, familyClientId, "refresh_token", options.onWarning);
+      await tryRevoke(revoke, token, familyClientId, "refresh_token", document.serverTarget, options.onWarning);
     }),
   );
 }
@@ -307,10 +314,11 @@ async function tryRevoke(
   token: string,
   clientId: string,
   tokenTypeHint: "refresh_token" | "access_token",
+  serverTarget: string | undefined,
   onWarning?: (message: string) => void,
 ): Promise<boolean> {
   try {
-    const ok = await revoke(token, clientId, tokenTypeHint);
+    const ok = await revoke(token, clientId, tokenTypeHint, serverTarget);
     if (!ok) onWarning?.("Best-effort token revocation did not succeed (continuing).");
     return ok;
   } catch {
@@ -833,6 +841,7 @@ async function revokeOrphan(
     exchange.refreshToken ?? exchange.accessToken,
     options.clientId,
     exchange.refreshToken ? "refresh_token" : "access_token",
+    options.serverTarget,
     options.onWarning,
   );
 }
@@ -917,7 +926,7 @@ export interface SignOutMachineWideOptions {
    * (`families.legacy`, F6.2; RFC 7009 returns 200 even for a wrong id/invalid token).
    */
   defaultClientId?: string;
-  /** Injectable best-effort revoker; defaults to RFC 7009 against the document's serverTarget. */
+  /** Injectable best-effort revoker, told the document's `serverTarget`; defaults to RFC 7009 against it. */
   revokeToken?: RevokeTokenFn;
   fetchImpl?: typeof fetch;
   onWarning?: (message: string) => void;
@@ -965,7 +974,7 @@ export async function signOutMachineWide(
       }
       revoked.push({
         family: name,
-        ok: await tryRevoke(revoke, token, clientId, "refresh_token", options.onWarning),
+        ok: await tryRevoke(revoke, token, clientId, "refresh_token", document.serverTarget, options.onWarning),
       });
     }
   } else if (state?.status === "unreadable") {

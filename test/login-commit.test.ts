@@ -246,7 +246,7 @@ describe("commitAgentLogin — the D6/F7 account-switch guard", () => {
     const store = freshStore(STORED_B);
     const filePath = path.join(store.baseDirectory, CREDENTIALS_FILE_NAME);
     const before = fs.readFileSync(filePath);
-    const revoked: Array<{ token: string; clientId: string; hint: string }> = [];
+    const revoked: Array<{ token: string; clientId: string; hint: string; server: string | undefined }> = [];
     const confirm = vi.fn(async () => false);
 
     const result = await commitAgentLogin({
@@ -255,8 +255,8 @@ describe("commitAgentLogin — the D6/F7 account-switch guard", () => {
       clientId: "unity-mcp-plugin",
       credentials: AGENT_CREDS, // usr_A minting onto a usr_B machine
       confirmAccountSwitch: confirm,
-      revokeToken: (token, clientId, hint) => {
-        revoked.push({ token, clientId, hint });
+      revokeToken: (token, clientId, hint, server) => {
+        revoked.push({ token, clientId, hint, server });
         return true;
       },
     });
@@ -264,7 +264,7 @@ describe("commitAgentLogin — the D6/F7 account-switch guard", () => {
     expect(confirm).toHaveBeenCalledWith({ storedSubject: "usr_B", newSubject: "usr_A" });
     expect(result).toEqual({ status: "switch-declined", storedSubject: "usr_B", newSubject: "usr_A" });
     // The just-minted (declined) family was revoked best-effort — no orphan device row.
-    expect(revoked).toEqual([{ token: "agent-r", clientId: "unity-mcp-plugin", hint: "refresh_token" }]);
+    expect(revoked).toEqual([{ token: "agent-r", clientId: "unity-mcp-plugin", hint: "refresh_token", server: AGENT_CREDS.serverTarget }]);
     // F untouched — byte-identical.
     expect(fs.readFileSync(filePath).equals(before)).toBe(true);
   });
@@ -912,6 +912,27 @@ describe("signOutMachineWide (F6/D5)", () => {
     expect(store.exists).toBe(false);
     // The F6 delete path also released + removed the lock file.
     expect(fs.existsSync(path.join(store.baseDirectory, CREDENTIALS_LOCK_FILE_NAME))).toBe(false);
+  });
+
+  it("tells the revoker which server each token is of; nothing when the sign-in names none (DEV-1337)", async () => {
+    const revokedAt = async (serverTarget: string | undefined): Promise<Array<[string, string | undefined]>> => {
+      const revoked: Array<[string, string | undefined]> = [];
+      const store = freshStore({
+        version: 2,
+        ...(serverTarget !== undefined ? { serverTarget } : {}),
+        families: {
+          agent: { accessToken: "aa", refreshToken: "agent-r", clientId: "app-dcr", scope: "mcp:agent" },
+          plugin: { accessToken: "pa", refreshToken: "plug-r", clientId: "unity-mcp-plugin", scope: "mcp:plugin" },
+        },
+      });
+      await signOutMachineWide({ store, revokeToken: (token, _id, _hint, server) => { revoked.push([token, server]); return true; } });
+      return revoked;
+    };
+    expect(await revokedAt("https://self-hosted.example")).toEqual([
+      ["agent-r", "https://self-hosted.example"],
+      ["plug-r", "https://self-hosted.example"],
+    ]);
+    expect(await revokedAt(undefined)).toEqual([["agent-r", undefined], ["plug-r", undefined]]);
   });
 
   it("offline sign-out: failed revokes never block the local delete (F6.4)", async () => {
