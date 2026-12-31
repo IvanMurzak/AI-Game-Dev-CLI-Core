@@ -68,7 +68,7 @@ export const MCP_AGENT_SCOPE = "mcp:agent";
 /** RFC 8628 §3.5 default polling interval when the server does not specify one (5 seconds). */
 export const DEFAULT_POLL_INTERVAL_MS = 5000;
 
-/** The shortest polling interval, whatever the server asks for (1 second). */
+/** The shortest polling interval accepted from a server (1 second). */
 const MIN_POLL_INTERVAL_MS = 1000;
 
 /** RFC 8628 §3.5 amount the polling interval grows by on each `slow_down` (5 seconds). */
@@ -240,7 +240,7 @@ export interface DeviceLoginOptions {
   delay?: (ms: number, signal?: AbortSignal) => Promise<void>;
   /** Injectable clock (ms since epoch); defaults to `Date.now`. For deadline tests. */
   now?: () => number;
-  /** Poll interval (ms) when the server gives none; defaults to {@link DEFAULT_POLL_INTERVAL_MS}. */
+  /** Poll interval (ms) when the server gives none, used as given; defaults to {@link DEFAULT_POLL_INTERVAL_MS}. */
   defaultPollIntervalMs?: number;
   /** Cancellation. */
   signal?: AbortSignal;
