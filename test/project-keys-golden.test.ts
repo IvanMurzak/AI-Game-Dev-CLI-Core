@@ -5,7 +5,7 @@ import * as path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 
 import { ProjectKeyStore, PROJECT_KEYS_FILE_NAME, identityCredentialCodec, projectKeyCacheKey, type ProjectKeyEntry } from "../src/index.js";
-import { issuerOrigin } from "../src/project-keys.js";
+import { issuerOrigin } from "../src/server-origin.js";
 
 /**
  * Cross-language parity with the C# `ProjectKeyStore` (MCP-Plugin-dotnet), gated by the golden vector

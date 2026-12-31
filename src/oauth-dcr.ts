@@ -6,7 +6,7 @@ import { writeFileAtomicSync } from "./atomic-file.js";
 import { MACHINE_STORE_DIR_NAME } from "./machine-credentials.js";
 import { describeErrorWithCause } from "./network-error.js";
 import { OAUTH_DEVICE_AUTHORIZATION_PATH, OAUTH_TOKEN_PATH } from "./oauth-device-flow.js";
-import { normalizeServerBase } from "./token-refresher.js";
+import { normalizeServerBase } from "./server-origin.js";
 
 /**
  * **RFC 8414** authorization-server metadata discovery + **RFC 7591** Dynamic Client Registration

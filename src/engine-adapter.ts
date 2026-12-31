@@ -3,7 +3,7 @@ import * as path from "node:path";
 
 import type { SessionLease } from "./editor-session.js";
 import { commandLineFileArgs, commandLineFlagValues, commandLineOpensFolder } from "./project-path.js";
-import { normalizeServerBase } from "./token-refresher.js";
+import { toAuthServerRoot } from "./server-origin.js";
 
 /**
  * The **engine-adapter contract** (auth-fixes design 02 §T7 / decision D1+D4) — the single typed seam
@@ -201,21 +201,6 @@ export function defaultStdioArgs(params: StdioArgsParams): string[] {
   ];
   if (params.token) args.push(`${SERVER_ARG_NAMES.token}=${params.token}`);
   return args;
-}
-
-/**
- * Reduce a connection URL to the authorization-server root (the {@link EngineAdapter.loginServerTarget}
- * implementation shared by all adapters). Strips a trailing `/p/<8-hex>` routing-pin segment, then a
- * trailing `/mcp` (via {@link normalizeServerBase}), then a trailing slash — so
- * `https://ai-game.dev/mcp/p/34ea75f2`, `https://ai-game.dev/mcp`, and `https://ai-game.dev` all
- * collapse to `https://ai-game.dev`. Returns the input trimmed of a trailing slash when it cannot be
- * reduced (never returns empty for a non-empty input).
- */
-export function toAuthServerRoot(connectionUrl: string): string {
-  const raw = (connectionUrl ?? "").trim();
-  if (!raw) return raw;
-  const withoutPin = raw.replace(/\/+$/, "").replace(/\/p\/[0-9a-f]{8}$/i, "");
-  return normalizeServerBase(withoutPin) ?? withoutPin.replace(/\/+$/, "");
 }
 
 // ── concrete adapters ───────────────────────────────────────────────────────────────────────────

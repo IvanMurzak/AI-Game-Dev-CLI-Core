@@ -230,7 +230,6 @@ export type {
 // ── token refresh (HTTP seam; 04 §3 wire rules — stored clientId, NO scope/resource) ──────────
 export {
   HttpTokenRefresher,
-  normalizeServerBase,
   buildRefreshForm,
   buildRefreshResult,
   isClientIdMismatch,
@@ -342,7 +341,6 @@ export {
   ridForPlatform,
   serverExecutableName,
   defaultStdioArgs,
-  toAuthServerRoot,
   getEngineAdapter,
   engineAdapters,
   unityAdapter,
@@ -497,9 +495,9 @@ export {
   resolveEnrollCode,
   upsertProjectPinIntoConfigs,
   EnrollmentError,
-  DEFAULT_CLOUD_BASE_URL,
 } from "./enroll.js";
 export type { RedeemedCredential, RedeemOptions, RunEnrollOptions, RunEnrollResult, PinUpsertResult } from "./enroll.js";
+export { DEFAULT_CLOUD_BASE_URL, normalizeServerBase, toAuthServerRoot } from "./server-origin.js";
 
 // ── server download (SHA256SUMS gate + in-process unzip) ────────────────────────────────────────
 export { downloadServer, findExtractedBinary, readVersionMarker } from "./server-download.js";

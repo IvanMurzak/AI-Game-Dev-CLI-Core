@@ -15,7 +15,7 @@ import {
 } from "./agents-registry.js";
 import { JsonAiAgentConfig, TomlAiAgentConfig, type JsonNode, type TomlValue, type AgentConfigFs, nodeFs } from "./agent-config.js";
 import { emitProgress, type ProgressCallback } from "./progress.js";
-import { toAuthServerRoot } from "./engine-adapter.js";
+import { toAuthServerRoot } from "./server-origin.js";
 import { MachineCredentialStore } from "./machine-credentials.js";
 import { MachineCredentialProvider } from "./credential-provider.js";
 import { HttpTokenRefresher } from "./token-refresher.js";

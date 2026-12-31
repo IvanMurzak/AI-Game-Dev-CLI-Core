@@ -978,3 +978,104 @@ describe("revokeTokenBestEffort (RFC 7009)", () => {
     expect(await revokeTokenBestEffort({ serverTarget: "https://x", token: "", clientId: "c" })).toBe(false);
   });
 });
+
+describe("a sign-in on another server (DEV-1336)", () => {
+  const OTHER = "https://mcp.example.com";
+  const seed = (serverTarget?: string): MachineCredentials => ({
+    version: 2,
+    subject: "usr_A",
+    ...(serverTarget !== undefined ? { serverTarget } : {}),
+    families: { agent: { accessToken: "old-a", refreshToken: "old-r", clientId: "app-dcr", scope: "mcp:agent" } },
+  });
+  const plugin = { accessToken: "new-a", refreshToken: "new-r" };
+
+  it.each([
+    ["https://ai-game.dev", OTHER],
+    [undefined, OTHER], // no server: the hosted one
+    ["http://localhost:5000", "http://localhost:5001"],
+    ["https://auth.example.com/a", "https://auth.example.com/b"],
+  ])("writeFamily replaces a document of %s with one of %s", (from, to) => {
+    const store = freshStore(seed(from));
+    store.writeFamily("plugin", plugin, { serverTarget: to });
+    expect(store.read()).toMatchObject({ serverTarget: to, families: { plugin } });
+    expect(JSON.stringify(store.read())).not.toMatch(/old-|usr_A/);
+  });
+
+  it.each([
+    ["https://ai-game.dev/mcp", "https://ai-game.dev"],
+    ["https://ai-game.dev/mcp/p/0123abcd", "https://ai-game.dev"],
+    [undefined, "https://ai-game.dev"],
+    ["https://AI-Game.dev:443/", "https://ai-game.dev"],
+    [OTHER, undefined],
+  ])("writeFamily merges into a document of %s with one of %s: the same server", (from, to) => {
+    const store = freshStore(seed(from));
+    store.writeFamily("plugin", plugin, to !== undefined ? { serverTarget: to } : {});
+    expect(store.read()).toMatchObject({ subject: "usr_A", families: { plugin, agent: { accessToken: "old-a" } } });
+  });
+
+  it.each([
+    ["https://ai-game.dev", ["https://ai-game.dev/oauth/revoke old-r"], "https://ai-game.dev"],
+    [undefined, [], "another server"], // it may not be the hosted one: its token goes nowhere
+  ])("a confirmed switch from %s: the old token is revoked there, never by the injected revoker", async (from, posts, named) => {
+    const posted: string[] = [];
+    const injected: string[] = [];
+    const warnings: string[] = [];
+    const result = await commitToolsOnlyLogin({
+      store: freshStore(seed(from)),
+      clientId: "cli",
+      credentials: { ...plugin, serverTarget: OTHER, subject: "usr_B" },
+      confirmAccountSwitch: () => true,
+      revokeToken: (token) => {
+        injected.push(token);
+        return true;
+      },
+      fetchImpl: (async (url: string | URL | Request, init?: RequestInit) => {
+        posted.push(`${String(url)} ${new URLSearchParams(String(init?.body)).get("token")}`);
+        return new Response(null, { status: 200 });
+      }) as typeof fetch,
+      onWarning: (message) => warnings.push(message),
+    });
+    expect(result.status).toBe("committed");
+    expect(posted).toEqual(posts);
+    expect(injected).toEqual([]);
+    expect(warnings[0]).toBe(`The saved sign-in on ${named} was replaced by this one.`);
+  });
+
+  it("the same account id on another server replaces too, without a question", async () => {
+    const store = freshStore(seed("https://ai-game.dev"));
+    const revokedAt: string[] = [];
+    const result = await commitToolsOnlyLogin({
+      store,
+      clientId: "cli",
+      credentials: { ...plugin, serverTarget: OTHER, subject: "usr_A" },
+      fetchImpl: (async (url: string | URL | Request) => {
+        revokedAt.push(String(url));
+        return new Response(null, { status: 200 });
+      }) as typeof fetch,
+    });
+    expect(result.status).toBe("committed");
+    expect(store.read()?.families?.agent).toBeUndefined();
+    expect(revokedAt).toEqual(["https://ai-game.dev/oauth/revoke"]);
+  });
+
+  it("a sign-in there during the exchange: the derived family is not written as that server's", async () => {
+    const store = freshStore();
+    const revoked: string[] = [];
+    const result = await commitAgentLogin({
+      store,
+      clientId: "cli",
+      credentials: { ...AGENT_CREDS, subject: undefined },
+      exchangeClient: scriptedExchange(() => {
+        store.writeFamily("plugin", plugin, { serverTarget: OTHER });
+        return EXCHANGE_OK;
+      }),
+      revokeToken: (token) => {
+        revoked.push(token);
+        return true;
+      },
+    });
+    expect(result).toMatchObject({ status: "aborted", reason: "subject-changed" });
+    expect(store.read()).toMatchObject({ serverTarget: OTHER, families: { plugin } });
+    expect(revoked).toEqual(["plug-r"]);
+  });
+});

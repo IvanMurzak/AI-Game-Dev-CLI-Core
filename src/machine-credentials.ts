@@ -6,6 +6,7 @@ import * as path from "node:path";
 import { isErrno, writeFileAtomicSync } from "./atomic-file.js";
 import type { MachineCredentialLock } from "./credential-lock.js";
 import { errorMessage } from "./network-error.js";
+import { isOfOtherServer } from "./server-origin.js";
 
 /**
  * TypeScript client of the shared machine credential store — the same on-disk contract the plugin's
@@ -823,6 +824,9 @@ export class MachineCredentialStore {
    * unknown fields), replace `family`, re-apply the v1 compat mirror, write. Returns the written
    * document.
    *
+   * A document has one server for all its tokens. When `options.serverTarget` is another server than the
+   * stored one, the document is replaced, not merged: its other tokens would be sent to the new server.
+   *
    * Fails CLOSED on an unreadable store unless `options.replaceUnreadable` is set — pass it ONLY
    * from an explicit user re-authorization flow (a fresh login owns the store; a background writer
    * never does). Even then a read that timed out is not replaced: that document is not damaged, and
@@ -842,10 +846,12 @@ export class MachineCredentialStore {
       if (options.replaceUnreadable !== true) throw unreadableError(state);
       if (readTimedOut(state)) throw new MachineCredentialStoreUnwritableError(CODEC_ENCRYPT_FAILURE_REASON, state.cause);
     }
-    const current = state.status === "ok" ? state.credentials : {};
+    const { serverTarget } = options;
+    const stored = state.status === "ok" ? state.credentials : {};
+    const current = isOfOtherServer(stored, serverTarget) ? {} : stored;
     const document: MachineCredentials = {
       ...withFamily(current, name, family),
-      ...(options.serverTarget !== undefined ? { serverTarget: options.serverTarget } : {}),
+      ...(serverTarget !== undefined ? { serverTarget } : {}),
       ...(options.subject !== undefined ? { subject: options.subject } : {}),
     };
     this.write(document);

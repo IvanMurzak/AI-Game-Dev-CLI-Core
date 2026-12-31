@@ -6,6 +6,9 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import {
   runEnroll,
+  getOrMintProjectKey,
+  MachineCredentialProvider,
+  ProjectKeyStore,
   redeemEnrollmentCode,
   normalizeRedeemResponse,
   resolveEnrollCode,
@@ -299,6 +302,70 @@ describe("enroll — runEnroll side effects (v2 pin + MED-2 serverTarget)", () =
     expect(stored.families?.plugin?.accessToken).toBe("b-plug-a");
     expect(stored.families?.agent).toBeUndefined();
     expect(JSON.stringify(stored)).not.toContain("a-agent");
+  });
+
+  it("DEV-1336: without `sub` on another server the old sign-in is replaced and revoked where it was issued", async () => {
+    const store = new MachineCredentialStore(path.join(tmp, "store"), identityCredentialCodec);
+    const farFuture = "2099-01-01T00:00:00.000Z";
+    store.write({
+      version: 2,
+      subject: "usr_A",
+      serverTarget: "https://ai-game.dev",
+      families: { agent: { accessToken: "a-agent", refreshToken: "a-agent-r", expiresAt: farFuture, clientId: "app-dcr", scope: "mcp:agent" } },
+    });
+    const projectDir = path.join(tmp, "project");
+    fs.mkdirSync(projectDir, { recursive: true });
+    const other = "https://mcp.example.com";
+    const redeem = redeemFetch({ access_token: "plug-a", refresh_token: "plug-r", expires_in: 3600, server_target: other });
+    const revokes: Array<{ url: string; token: string | null }> = [];
+    const injected: string[] = [];
+    const warnings: string[] = [];
+
+    const res = await runEnroll({
+      code: "CODE",
+      projectPath: projectDir,
+      adapter: unityAdapter,
+      store,
+      baseUrl: other,
+      fetchImpl: (async (url: string | URL | Request, init?: RequestInit) => {
+        if (!String(url).endsWith("/oauth/revoke")) return redeem(url, init);
+        revokes.push({ url: String(url), token: new URLSearchParams(String(init?.body)).get("token") });
+        return new Response(null, { status: 200 });
+      }) as typeof fetch,
+      revokeToken: (token) => {
+        injected.push(token);
+        return true;
+      },
+      onWarning: (message) => warnings.push(message),
+    });
+
+    expect(res).toMatchObject({ status: "enrolled", serverTarget: other });
+    const stored = store.read()!;
+    expect(stored.serverTarget).toBe(other);
+    expect(stored.subject).toBeUndefined();
+    expect(Object.keys(stored.families!)).toEqual(["plugin"]);
+    expect(revokes).toEqual([{ url: "https://ai-game.dev/oauth/revoke", token: "a-agent-r" }]);
+    expect(injected).toEqual([]); // bound to the new server
+    expect(warnings).toEqual(["The saved sign-in on https://ai-game.dev was replaced by this one."]);
+
+    // The project key mint, which sent the old token to the new server.
+    const sent: string[] = [];
+    await getOrMintProjectKey({
+      pin: "0123abcd",
+      engine: "unity",
+      issuer: other,
+      credentials: new MachineCredentialProvider(store),
+      store: new ProjectKeyStore(store.baseDirectory, identityCredentialCodec),
+      transport: {
+        mint: async (request) => {
+          sent.push(request.accessToken);
+          return { ok: false, status: 500, reason: "HTTP 500" };
+        },
+        validate: async () => "invalid",
+        revoke: async () => ({ ok: true }),
+      },
+    });
+    expect(sent).toEqual(["plug-a"]);
   });
 
   it("derives the pin with v2 normalization (B5 fix — no per-CLI workaround)", async () => {

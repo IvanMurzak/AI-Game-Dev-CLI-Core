@@ -18,6 +18,7 @@ import { DEFAULT_PLUGIN_SCOPE } from "./oauth-device-flow.js";
 import { derivePinV2 } from "./project-identity.js";
 import { writeProjectMarker } from "./project-marker.js";
 import { pinUrl } from "./routing.js";
+import { DEFAULT_CLOUD_BASE_URL } from "./server-origin.js";
 import { agentRegistry, configPathsOf } from "./agents-registry.js";
 import { describeErrorWithCause } from "./network-error.js";
 
@@ -37,9 +38,6 @@ import { describeErrorWithCause } from "./network-error.js";
  *     {@link EngineAdapter.loginServerTarget}(redeemed target) — the AS root, NEVER a pinned
  *     `/mcp/p/<pin>` hub URL, so the credential's refresh base is correct.
  */
-
-/** The default hosted authorization-server base. */
-export const DEFAULT_CLOUD_BASE_URL = "https://ai-game.dev";
 
 /** Raised on any enrollment-redeem failure. Carries the HTTP status when one was received. */
 export class EnrollmentError extends Error {
@@ -304,7 +302,8 @@ export type RunEnrollResult =
  * fail closed) ⇒ revoke the just-redeemed family best-effort and abort with NOTHING written
  * (no store write, no project marker, no pin upsert); confirm ⇒ REPLACE the
  * store (single-account, D6), then revoke A's families. Pre-a6 servers return no `sub` — nothing to compare,
- * today's merge behavior is kept (F7.3).
+ * the family is merged in (F7.3), unless the stored sign-in is of another server: that one is replaced and
+ * then revoked there, since the store has one server for all its tokens.
  */
 export async function runEnroll(opts: RunEnrollOptions): Promise<RunEnrollResult> {
   const credential = await redeemEnrollmentCode(opts.code, {
