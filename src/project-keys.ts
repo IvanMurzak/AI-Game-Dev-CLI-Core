@@ -5,6 +5,7 @@ import * as path from "node:path";
 import { writeFileAtomicSync } from "./atomic-file.js";
 import type { LoginRequiredError, MachineCredentialProvider } from "./credential-provider.js";
 import { DEFAULT_CLOUD_BASE_URL } from "./enroll.js";
+import { inTurn } from "./lock-turns.js";
 import {
   DPAPI_HOST_REMEDY,
   MACHINE_STORE_DIR_NAME,
@@ -582,8 +583,10 @@ async function resolveProjectKey(options: GetOrMintProjectKeyOptions, forceMint:
     let cachedNewKey = true;
     try {
       // The read-merge-write runs under the machine store lock (credentials.lock — shared with the
-      // C# plugin), so two concurrent writers cannot drop each other's entries.
-      await options.credentials.lock.withLock(() => store.put({
+      // C# plugin), so two concurrent writers cannot drop each other's entries. In turn: a refresh of
+      // the same provider may hold that lock object, which is not reentrant.
+      const { lock } = options.credentials;
+      await inTurn(lock, () => lock.withLock(() => store.put({
         key: minted.minted.key,
         keyId: minted.minted.keyId,
         pin,
@@ -591,7 +594,7 @@ async function resolveProjectKey(options: GetOrMintProjectKeyOptions, forceMint:
         sub: login.sub,
         engine: options.engine,
         createdAt: minted.minted.createdAt,
-      }));
+      })));
     } catch (err) {
       cachedNewKey = false;
       warnings.push(

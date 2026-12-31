@@ -1,6 +1,7 @@
 import { CredentialLockBusyError, MachineCredentialLock } from "./credential-lock.js";
 import { PersistedDeadFamilyMemo } from "./dead-family-memo.js";
 import { engineAdapters } from "./engine-adapter.js";
+import { inTurn } from "./lock-turns.js";
 import {
   MachineCredentialStoreUnreadableError,
   dpapiCallTimeoutMs,
@@ -32,6 +33,9 @@ import {
  *     refresh on a server 401 via {@link refresh}. Both run the 04 §2 critical section under the
  *     {@link MachineCredentialLock}: acquire → **re-read the store** (double-checked — a peer that
  *     already refreshed is adopted without a network call) → refresh (≤15 s) → write → release.
+ *     Overlapping calls that need a refresh run one after another, in the order they came
+ *     ({@link inTurn}); one that waited takes over what the call before it got:
+ *     the new token, or the failure.
  *  2. The refresh request presents the **family's stored `clientId`** (04 §1/D8). The component
  *     default (`defaultClientId` option) is used ONLY when the family stores none — the
  *     `families.legacy` case (§3.7, status-quo behavior) — never over a stored id.
@@ -46,7 +50,8 @@ import {
  *     the next CLI process does not re-present the dead token either.
  *  6. Rate discipline: at most one network refresh attempt per family per skew window per
  *     provider (one provider per CLI process). A TRANSIENT failure (network error, timeout, 5xx)
- *     is retried once promptly and then only held back for {@link TRANSIENT_REFRESH_COOLDOWN_MS}:
+ *     is retried once promptly and then only held back for {@link TRANSIENT_REFRESH_COOLDOWN_MS}.
+ *     A request the caller aborted is transient too; its prompt retry is left to a call that waited for it:
  *     the server may have rotated the token and lost the response, and the retry of the same
  *     token is absorbed only inside its short rotation grace window — holding it back for the
  *     whole skew window turned a lost response into a family revoke ("reuse detected").
@@ -202,12 +207,13 @@ export interface MachineCredentialProviderOptions {
 /** Options of {@link MachineCredentialProvider.getAccessToken} and {@link MachineCredentialProvider.refresh}. */
 export interface CredentialCallOptions {
   family?: CredentialPlane;
-  /** Ends the wait for the saved sign-in and for the refresh request. */
+  /** Ends the wait for the saved sign-in, for an earlier call of this provider and for the refresh request. */
   signal?: AbortSignal;
   /**
    * Limit for reading the saved sign-in ({@link ReadStateOptions.timeoutMs}), all reads of the call together: the
    * first one, and those of a refresh when another process replaced the file meanwhile. Past it the call fails with
-   * the timeout error. A refresh already sent is never cut short, and the wait for the lock is not counted.
+   * the timeout error. A refresh already sent is never cut short, and the wait for the lock or for an earlier
+   * call of this provider is not counted.
    */
   readTimeoutMs?: number;
 }
@@ -297,8 +303,8 @@ class SignInReads {
 
 /** Internal outcome of one family-refresh attempt. */
 type RefreshOutcome =
-  | { kind: "refreshed"; family: MachineTokenFamily; document: MachineCredentials | null }
-  | { kind: "adopted"; family: MachineTokenFamily; document: MachineCredentials | null }
+  | { kind: "refreshed"; family: MachineTokenFamily; document: MachineCredentials }
+  | { kind: "adopted"; family: MachineTokenFamily; document: MachineCredentials }
   | {
       kind: "invalid-grant";
       reason: string;
@@ -309,6 +315,20 @@ type RefreshOutcome =
   | { kind: "busy"; error: CredentialLockBusyError }
   | { kind: "unreadable"; error: MachineCredentialStoreUnreadableError }
   | { kind: "failed"; reason: string; transient?: boolean };
+
+/**
+ * How the last refresh of a family failed, or (`busy`, for all families) the last wait for the lock, and when that
+ * call ended: a call that waited for it meanwhile fails the same way. The `_lastAttempt` of a provider does not do
+ * for that: it counts from the start of a request, so after a timeout it holds back nothing. By lock object, like
+ * the turns: providers that share one wait for each other.
+ */
+type LastFailures = Map<
+  CredentialFamilyName | "busy",
+  { endedAt: number; refreshToken: string | undefined; outcome: RefreshOutcome }
+>;
+const lastFailuresByLock = new WeakMap<object, LastFailures>();
+
+const STORE_READ_FAILED: RefreshOutcome = { kind: "failed", reason: "reading the machine credential store failed" };
 
 export class MachineCredentialProvider {
   private readonly _store: MachineCredentialStore;
@@ -323,8 +343,8 @@ export class MachineCredentialProvider {
   private readonly _transientRetryDelayMs: number;
   private readonly _persistedMemo: PersistedDeadFamilyMemo | undefined;
 
-  /** Rate discipline (04 §3 rule 6): last network attempt per family, and whether it was transient. */
-  private readonly _lastAttempt = new Map<CredentialFamilyName, { at: number; transient: boolean }>();
+  /** Rate discipline (04 §3 rule 6): last network attempt per family, whether it was transient, and whether its caller aborted. */
+  private readonly _lastAttempt = new Map<CredentialFamilyName, { at: number; transient: boolean; aborted?: boolean }>();
   /** Families this process observed dying (rule 5): family → {reason, the dead refresh token}. */
   private readonly _deadFamilies = new Map<
     CredentialFamilyName,
@@ -403,8 +423,10 @@ export class MachineCredentialProvider {
    * unreadable under the lock, or when a read timed out (`codecFailure: "timeout"`: retry later
    * — NOT a sign-in problem either). The file is never touched. Every read waits for
    * PowerShell without blocking ({@link MachineCredentialStore.readStateAsync}); `signal` ends the wait,
-   * and the call then rejects with the signal's reason.
-   * A refresh failure while the current token is still valid returns the current token.
+   * and the call then rejects with the signal's reason. It also ends the wait for an earlier call of this
+   * provider, and the refresh request.
+   * A refresh failure while the current token is still valid returns the current token, also when
+   * `signal` ended the request.
    */
   async getAccessToken(
     options: CredentialCallOptions = {},
@@ -423,9 +445,7 @@ export class MachineCredentialProvider {
 
     // The in-call transient retry only when the caller cannot proceed without a new token — a
     // still-valid token is returned at once and the next call retries after the short cooldown.
-    const outcome = await this.refreshFamily(resolved.name, resolved.family, reads, {
-      retryTransient: this.isExpired(resolved.family),
-    });
+    const outcome = await this.refreshInTurn(plane, resolved, reads, (family) => this.isExpired(family));
     if ((outcome.kind === "refreshed" || outcome.kind === "adopted") && outcome.family.accessToken) {
       return outcome.family.accessToken;
     }
@@ -436,7 +456,7 @@ export class MachineCredentialProvider {
     if (!this.isExpired(resolved.family)) {
       return resolved.family.accessToken;
     }
-    throw this.failureToError(outcome);
+    throw this.failureToError(outcome, options.signal);
   }
 
   /**
@@ -453,7 +473,7 @@ export class MachineCredentialProvider {
    * {@link LoginRequiredError} when refresh is impossible or the family is dead (expiry /
    * family-revoke), {@link CredentialLockBusyError} on a contended lock (retry later), and
    * {@link MachineCredentialStoreUnreadableError} on an unreadable store or, as {@link getAccessToken},
-   * a read that timed out.
+   * a read that timed out. `signal` works as there.
    */
   async refresh(
     options: CredentialCallOptions = {},
@@ -462,23 +482,73 @@ export class MachineCredentialProvider {
     const reads = new SignInReads(this._store, options.signal, options.readTimeoutMs);
     const current = await this.readOrThrowLoginRequired(reads);
     const resolved = current === null ? null : this.resolvePlane(current, plane);
-    if (current === null || !resolved?.family.refreshToken) {
+    if (!resolved?.family.refreshToken) {
       throw new LoginRequiredError("no refresh token");
     }
 
-    const outcome = await this.refreshFamily(resolved.name, resolved.family, reads, {
-      retryTransient: true,
-    });
+    const outcome = await this.refreshInTurn(plane, resolved, reads, () => true);
     if (outcome.kind === "refreshed" || outcome.kind === "adopted") {
-      return this.servedDocument(
-        outcome.document ?? this.inMemoryDocument(current, resolved.name, outcome.family),
-        outcome.family,
-      );
+      return this.servedDocument(outcome.document, outcome.family);
     }
-    throw this.failureToError(outcome);
+    throw this.failureToError(outcome, options.signal);
   }
 
   // ── refresh machinery ─────────────────────────────────────────────────────────────────────────
+
+  /**
+   * {@link refreshFamily} for the family that serves `plane`, after every earlier refresh on this lock (rule 1).
+   * `resolved` is what the call read before it got its turn. After a wait it is read again: the call before
+   * may have renewed it, and the checks of {@link refreshFamily} are about the sign-in as it is now.
+   */
+  private async refreshInTurn(
+    plane: CredentialPlane,
+    resolved: { name: CredentialFamilyName; family: MachineTokenFamily },
+    reads: SignInReads,
+    retryTransient: (family: MachineTokenFamily) => boolean,
+  ): Promise<RefreshOutcome> {
+    const queuedAt = performance.now();
+    const lastFailures: LastFailures = lastFailuresByLock.get(this._lock) ?? new Map();
+    lastFailuresByLock.set(this._lock, lastFailures);
+    const outcome = await inTurn(this._lock, async (waited): Promise<RefreshOutcome> => {
+      let { name, family } = resolved;
+      let renewed: RefreshOutcome | undefined;
+      let failure: RefreshOutcome | undefined;
+      if (waited) {
+        const state = await this.readAgain(reads);
+        if (state === null) return STORE_READ_FAILED;
+        if (state.status === "unreadable") return { kind: "unreadable", error: unreadableError(state) };
+        const now = state.status === "ok" && state.credentials ? this.resolvePlane(state.credentials, plane) : null;
+        if (state.status !== "ok" || now === null) return { kind: "failed", reason: "not signed in" };
+        if (now.family.accessToken && now.family.accessToken !== family.accessToken) {
+          const adopted: RefreshOutcome = { kind: "adopted", family: now.family, document: state.credentials };
+          if (!this.shouldRefresh(now.family)) return adopted;
+          if (!this.isExpired(now.family)) renewed = adopted; // short-lived: good enough when no newer one comes
+        }
+        ({ name, family } = now);
+        const [own, busy] = [lastFailures.get(name), lastFailures.get("busy")];
+        if (own && own.endedAt >= queuedAt && own.refreshToken === family.refreshToken) failure = own.outcome;
+        else if (busy && busy.endedAt >= queuedAt) failure = busy.outcome;
+      }
+      if (failure === undefined) {
+        const own = await this.refreshFamily(name, family, reads, { retryTransient: retryTransient(family), waited });
+        if (own.kind === "refreshed" || own.kind === "adopted") return own;
+        failure = own;
+        // Not an abort, of this call or of the one whose cooldown it met: the next one that needs a token retries.
+        const aborted = reads.signal?.aborted || this._lastAttempt.get(name)?.aborted;
+        if (own.kind === "busy" || (own.kind === "failed" && !(own.transient && aborted))) {
+          lastFailures.set(own.kind === "busy" ? "busy" : name, {
+            endedAt: performance.now(),
+            refreshToken: family.refreshToken,
+            outcome: own,
+          });
+        }
+      }
+      return renewed ?? failure;
+    }, reads.signal);
+    // After the turn: the next call reads the renewal from memory and need not wait for the save.
+    if (outcome.kind === "refreshed" && this._store.hasUnsavedRenewal) await this.waitForSave(reads.signal);
+    return outcome;
+  }
 
   /**
    * One full family-refresh attempt: dead-family memo → rate discipline → lock → critical section
@@ -488,7 +558,7 @@ export class MachineCredentialProvider {
     name: CredentialFamilyName,
     snapshot: MachineTokenFamily,
     reads: SignInReads,
-    options: { retryTransient: boolean },
+    options: { retryTransient: boolean; waited: boolean },
   ): Promise<RefreshOutcome> {
     const { signal } = reads;
     // Rule 5, "never loop": a family this process saw die stays dead — unless the credential was
@@ -506,13 +576,18 @@ export class MachineCredentialProvider {
     const last = this._lastAttempt.get(name);
     const window = last?.transient ? TRANSIENT_REFRESH_COOLDOWN_MS : this._skewMs;
     if (last !== undefined && this._clock() - last.at < window) {
-      return {
-        kind: "failed",
-        reason:
-          this._lastFailureReason ??
-          "refresh already attempted for this family within the current skew window",
-        transient: last.transient,
-      };
+      // A call that waited for one its caller aborted is not to fail for that: it makes the prompt retry
+      // the aborted one left out.
+      if (!(options.waited && options.retryTransient && last.aborted)) {
+        return {
+          kind: "failed",
+          reason:
+            this._lastFailureReason ??
+            "refresh already attempted for this family within the current skew window",
+          transient: last.transient,
+        };
+      }
+      await sleep(this._transientRetryDelayMs);
     }
 
     // Rule 5 across processes: an earlier process (this CLI's previous run, an engine plugin, the
@@ -540,6 +615,11 @@ export class MachineCredentialProvider {
       if (!signal?.aborted) {
         outcome = await this.lockedAttempt(name, snapshot, reads);
       }
+    }
+
+    if (outcome.kind === "failed" && outcome.transient && signal?.aborted) {
+      const attempt = this._lastAttempt.get(name);
+      if (attempt) attempt.aborted = true;
     }
 
     if (outcome.kind !== "invalid-grant") {
@@ -573,9 +653,7 @@ export class MachineCredentialProvider {
     reads: SignInReads,
   ): Promise<RefreshOutcome> {
     try {
-      const outcome = await this._lock.withLock(() => this.criticalSection(name, snapshot, reads));
-      if (outcome.kind === "refreshed" && this._store.hasUnsavedRenewal) await this.waitForSave(reads.signal);
-      return outcome;
+      return await this._lock.withLock(() => this.criticalSection(name, snapshot, reads));
     } catch (err) {
       if (err instanceof CredentialLockBusyError) {
         this._onWarning(
@@ -616,7 +694,7 @@ export class MachineCredentialProvider {
   ): Promise<RefreshOutcome> {
     const state = await this.readAgain(reads);
     if (state === null) {
-      return { kind: "failed", reason: "reading the machine credential store failed" };
+      return STORE_READ_FAILED;
     }
     if (state.status === "unreadable") {
       // c1 review A3: unreadable mid-refresh is busy/transient — NEVER a signal to overwrite.
@@ -631,7 +709,7 @@ export class MachineCredentialProvider {
     // Double-checked refresh: adopt a PEER's rotation observed on the under-lock re-read. The
     // re-read family must actually DIFFER from our snapshot — re-adopting the very token the
     // caller just saw fail (a reactive 401) would bounce the same rejected token back to the hub.
-    if (family?.accessToken && family.accessToken !== snapshot.accessToken) {
+    if (document !== null && family?.accessToken && family.accessToken !== snapshot.accessToken) {
       if (!this.shouldRefresh(family) || this.parseExpiry(family.expiresAt) === null) {
         // Fresh beyond the skew — or rotated with unknown expiry (recover reactively if needed).
         return { kind: "adopted", family, document };
@@ -639,7 +717,7 @@ export class MachineCredentialProvider {
     }
 
     const refreshToken = family?.refreshToken;
-    if (family === undefined || refreshToken === undefined || refreshToken === "") {
+    if (document === null || family === undefined || refreshToken === undefined || refreshToken === "") {
       this._lastFailureReason = "no refresh token";
       return { kind: "failed", reason: "no refresh token" };
     }
@@ -656,6 +734,11 @@ export class MachineCredentialProvider {
         reason:
           "no client id available for refresh (the family stores none and no component default is configured)",
       };
+    }
+
+    // Aborted before anything was sent (during the wait for the lock, say): no attempt, so no cooldown.
+    if (reads.signal?.aborted) {
+      return { kind: "failed", reason: errorMessage(reads.signal.reason), transient: true };
     }
 
     const attempt = { at: this._clock(), transient: false };
@@ -676,19 +759,24 @@ export class MachineCredentialProvider {
         result = await this._refresher.refresh({
           refreshToken,
           clientId: candidate,
-          serverTarget: document?.serverTarget,
+          serverTarget: document.serverTarget,
           signal: reads.signal,
         });
       } catch (err) {
         // Defensive: a well-behaved refresher fails closed, but a throw is no verdict on the token
         // either — treat it like the transient network failure it almost always is.
         this._onWarning(`Token refresh error (${errorMessage(err)}).`);
-        result = { ok: false, reason: errorMessage(err), transient: !reads.signal?.aborted };
+        result = { ok: false, reason: errorMessage(err), transient: true };
         break;
       }
       if (!isClientIdMismatch(result) || Date.now() - startedAt > CLIENT_ID_FALLBACK_BUDGET_MS) {
         break;
       }
+    }
+
+    // The abort of the caller is no verdict on the token either, whatever an injected refresher makes of it.
+    if (!result.ok && reads.signal?.aborted && !isTokenVerdict(result.reason)) {
+      result = { ...result, transient: true };
     }
 
     if (!result.ok && result.transient === true) {
@@ -710,12 +798,7 @@ export class MachineCredentialProvider {
       // Never a verdict: a TRANSIENT failure (a 5xx that happens to carry `invalid_grant`), or a
       // client-id mismatch — the token is live for its real mint client (rule 7).
       const mismatch = isClientIdMismatch(result);
-      if (
-        !result.ok &&
-        !result.transient &&
-        !mismatch &&
-        (reason === "invalid_grant" || reason === "invalid_target")
-      ) {
+      if (!result.ok && !result.transient && !mismatch && isTokenVerdict(reason)) {
         return {
           kind: "invalid-grant",
           reason,
@@ -756,20 +839,21 @@ export class MachineCredentialProvider {
       return { kind: "refreshed", family: rotated, document: written };
     } catch (err) {
       this._store.keepRenewal(state, name, rotated); // saved again once the lock is released
+      const unsaved = { ...document, families: { ...effectiveFamilies(document), [name]: rotated } };
       if (err instanceof MachineCredentialStoreUnreadableError) {
         // A3: something corrupted the store under us (a non-lock-honoring writer) — never
         // overwrite it. Keep the fresh token in memory so the command can proceed.
         this._onWarning(
           "Persisting the refreshed credential was skipped: the store became unreadable (never overwritten); using the in-memory token.",
         );
-        return { kind: "refreshed", family: rotated, document: null };
+        return { kind: "refreshed", family: rotated, document: unsaved };
       }
       // Disk-write failure: the atomic write left any existing good file intact. The command
       // can proceed on the in-memory token.
       this._onWarning(
         `Persisting refreshed credential failed (${errorMessage(err)}); using in-memory token.`,
       );
-      return { kind: "refreshed", family: rotated, document: null };
+      return { kind: "refreshed", family: rotated, document: unsaved };
     }
   }
 
@@ -801,7 +885,11 @@ export class MachineCredentialProvider {
     return detail;
   }
 
-  private failureToError(outcome: RefreshOutcome): Error {
+  /** What the call rejects with: the reason of an aborted `signal`, unless there is a verdict on the sign-in. */
+  private failureToError(outcome: RefreshOutcome, signal: AbortSignal | undefined): unknown {
+    if (signal?.aborted && (outcome.kind === "busy" || (outcome.kind === "failed" && outcome.transient))) {
+      return signal.reason;
+    }
     switch (outcome.kind) {
       case "busy":
         return outcome.error;
@@ -916,18 +1004,6 @@ export class MachineCredentialProvider {
     return served;
   }
 
-  /** Build the in-memory fallback document when a rotated family could not be persisted. */
-  private inMemoryDocument(
-    current: MachineCredentials,
-    name: CredentialFamilyName,
-    family: MachineTokenFamily,
-  ): MachineCredentials {
-    return {
-      ...current,
-      families: { ...effectiveFamilies(current), [name]: family },
-    };
-  }
-
   // ── expiry math ───────────────────────────────────────────────────────────────────────────────
 
   private shouldRefresh(family: MachineTokenFamily): boolean {
@@ -948,6 +1024,11 @@ export class MachineCredentialProvider {
     const ms = Date.parse(expiresAt);
     return Number.isNaN(ms) ? null : ms;
   }
+}
+
+/** True for the OAuth errors that end a refresh token (a client-id mismatch, rule 7, has the same code). */
+function isTokenVerdict(reason: string): boolean {
+  return reason === "invalid_grant" || reason === "invalid_target";
 }
 
 /** `invalid_grant: refresh token has expired` — the OAuth code plus the server's description. */

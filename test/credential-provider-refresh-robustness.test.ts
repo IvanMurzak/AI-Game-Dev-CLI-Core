@@ -2,7 +2,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
   DEAD_FAMILY_MEMO_FILE_NAME,
@@ -357,5 +357,375 @@ describe("client-id mismatch exhaustion is not a family death (rule 7)", () => {
       provider(store, scriptedRefresher(() => MISMATCH), { onTelemetry: (e) => events.push(e) }).getAccessToken(),
     ).rejects.toThrow(/issued to another application \(invalid_grant: client_id does not match the refresh token\)/);
     expect(events).toHaveLength(0);
+  });
+});
+
+/** A refresher whose answers the test gives by hand; it ends like `fetch` when the caller aborts. */
+function manualRefresher() {
+  const calls: Array<TokenRefreshRequest & { answer: (result: TokenRefreshResult) => void }> = [];
+  const refresher: TokenRefresher = {
+    refresh: (request) =>
+      new Promise((resolve) => {
+        calls.push({ ...request, answer: resolve });
+        const aborted = () => resolve({ ok: false, reason: "This operation was aborted", transient: true });
+        if (request.signal?.aborted) aborted();
+        else request.signal?.addEventListener("abort", aborted, { once: true });
+      }),
+  };
+  const sent = (count: number) => vi.waitFor(() => expect(calls).toHaveLength(count));
+  return { calls, refresher, sent };
+}
+
+const NETWORK_DOWN: TokenRefreshResult = { ok: false, reason: "fetch failed (ECONNRESET)", transient: true };
+const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
+
+describe("overlapping calls on one provider run one after another (DEV-1327)", () => {
+  it.each([
+    ["an expired", -1_000],
+    ["a still-valid", 30_000],
+  ])("%s token is renewed with one request, and every call gets the new one", async (_name, expiresIn) => {
+    const store = freshStore({ ...collapsedV1(), expiresAt: iso(expiresIn) });
+    const refresher = scriptedRefresher(() => ROTATED);
+    const p = provider(store, refresher);
+
+    const [a, b, c] = await Promise.all([p.getAccessToken(), p.getAccessToken(), p.refresh()]);
+
+    expect([a, b, c.accessToken, c.refreshToken]).toEqual(["fresh-a", "fresh-a", "fresh-a", "fresh-r"]);
+    expect(refresher.calls).toHaveLength(1);
+  });
+
+  it("a call that comes at any moment of a running refresh gets the new token", async () => {
+    const callAfter = async (ticks: number) => {
+      const store = freshStore(collapsedV1());
+      const { calls, refresher, sent } = manualRefresher();
+      const p = provider(store, refresher);
+      const first = p.getAccessToken();
+      await sent(1);
+      calls[0]!.answer(ROTATED);
+      for (let i = 0; i < ticks; i++) await Promise.resolve();
+      expect(await Promise.all([first, p.getAccessToken()]), `after ${ticks} microtasks`).toEqual(["fresh-a", "fresh-a"]);
+      expect(calls).toHaveLength(1);
+    };
+    await Promise.all(Array.from({ length: 40 }, (_, ticks) => callAfter(ticks)));
+  }, 30_000); // 40 stores, each written to disk with fsync: seconds on a busy machine
+
+  it("a renewed token that is itself about to expire is served, not refused by the rate discipline", async () => {
+    const store = freshStore(collapsedV1());
+    const refresher = scriptedRefresher(() => ({ ...ROTATED, expiresAt: iso(30_000) }) as TokenRefreshResult);
+    const p = provider(store, refresher);
+    const [a, b] = await Promise.all([p.refresh(), p.refresh()]);
+    expect([a.accessToken, b.accessToken]).toEqual(["fresh-a", "fresh-a"]);
+    expect(refresher.calls).toHaveLength(1);
+  });
+
+  it("different families queue too, each with its own request", async () => {
+    const family = (name: string) => ({ accessToken: `${name}-a`, refreshToken: `${name}-r`, expiresAt: iso(-1_000), clientId: name });
+    const store = freshStore({ version: 2, families: { agent: family("agent"), plugin: family("plugin") } });
+    let running = 0;
+    const refresher: TokenRefresher = {
+      refresh: async ({ refreshToken }) => {
+        expect(++running).toBe(1);
+        await settle();
+        running--;
+        return { ok: true, accessToken: `new-${refreshToken}`, refreshToken: "next", expiresAt: iso(3_600_000) };
+      },
+    };
+    const p = provider(store, refresher);
+    expect(await Promise.all([p.getAccessToken({ family: "agent" }), p.getAccessToken({ family: "hub" })])).toEqual([
+      "new-agent-r",
+      "new-plugin-r",
+    ]);
+  });
+
+  it("two providers that share one lock object queue as well", async () => {
+    const store = freshStore(collapsedV1());
+    const lock = new MachineCredentialLock(store.baseDirectory);
+    const refresher = scriptedRefresher(() => ROTATED);
+    const [p, q] = [provider(store, refresher, { lock }), provider(store, refresher, { lock })];
+    expect(await Promise.all([p.getAccessToken(), q.getAccessToken()])).toEqual(["fresh-a", "fresh-a"]);
+    expect(refresher.calls).toHaveLength(1);
+  });
+
+  it("nor does the other provider on that lock send again when the first one failed", async () => {
+    const store = freshStore(collapsedV1());
+    const lock = new MachineCredentialLock(store.baseDirectory);
+    const refresher = scriptedRefresher(() => NETWORK_DOWN);
+    const [p, q] = [provider(store, refresher, { lock }), provider(store, refresher, { lock })];
+    const results = await Promise.allSettled([p.getAccessToken(), q.getAccessToken()]);
+    expect(results.map((r) => r.status)).toEqual(["rejected", "rejected"]);
+    expect(refresher.calls).toHaveLength(2); // the attempt of the first and its prompt retry
+  });
+
+  it("the failure of a sign-in that was replaced meanwhile is not that of the new one", async () => {
+    const store = freshStore(collapsedV1());
+    const lock = new MachineCredentialLock(store.baseDirectory);
+    const { calls, refresher, sent } = manualRefresher();
+    const first = provider(store, refresher, { lock }).getAccessToken().catch((err: unknown) => err);
+    await sent(1);
+    const second = provider(store, refresher, { lock }).getAccessToken();
+    await settle();
+    store.write({ ...collapsedV1(), accessToken: "other-a", refreshToken: "other-r" }); // expired as well
+    calls[0]!.answer({ ok: false, reason: "invalid_request" });
+    await sent(2);
+    expect(calls[1]!.refreshToken).toBe("other-r");
+    calls[1]!.answer(ROTATED);
+    expect(await second).toBe("fresh-a");
+    expect(await first).toBeInstanceOf(LoginRequiredError);
+  });
+
+  it("a call that waited for a failure fails the same way and sends nothing, even when the cooldown has passed", async () => {
+    let now = NOW;
+    const store = freshStore(collapsedV1());
+    const refresher = scriptedRefresher(() => {
+      now += TRANSIENT_REFRESH_COOLDOWN_MS * 3; // a request that ran into its timeout
+      return NETWORK_DOWN;
+    });
+    const p = provider(store, refresher, { clock: () => now });
+
+    const results = await Promise.allSettled([p.getAccessToken(), p.getAccessToken(), p.refresh()]);
+    for (const result of results) {
+      expect(result).toMatchObject({ status: "rejected", reason: { message: expect.stringMatching(/temporarily .*retry shortly/) } });
+    }
+    expect(refresher.calls).toHaveLength(2); // the first call and its prompt retry
+
+    await expect(p.getAccessToken()).rejects.toThrow(/retry shortly/); // a later call sends again
+    expect(refresher.calls).toHaveLength(4);
+  });
+
+  it("a dead family is one request and one telemetry event for all waiting calls; a still-valid token is served", async () => {
+    for (const [expiresIn, status] of [[-1_000, "rejected"], [30_000, "fulfilled"]] as const) {
+      const store = freshStore({ ...collapsedV1(), expiresAt: iso(expiresIn) });
+      const events: CredentialTelemetryEvent[] = [];
+      const refresher = scriptedRefresher(() => EXPIRED);
+      const p = provider(store, refresher, { fallbackClientIds: [], onTelemetry: (e) => events.push(e) });
+      const results = await Promise.allSettled([p.getAccessToken(), p.getAccessToken(), p.getAccessToken()]);
+      expect(results.map((r) => r.status)).toEqual([status, status, status]);
+      if (results[1]!.status === "rejected") expect(results[1]!.reason).toMatchObject({ message: expect.stringMatching(/no longer valid/) });
+      expect(refresher.calls).toHaveLength(1);
+      expect(events).toHaveLength(1);
+    }
+  });
+
+  it("a lock another process holds is waited for once, not once per call", async () => {
+    const store = freshStore(collapsedV1());
+    const other = new MachineCredentialLock(store.baseDirectory);
+    await other.acquire();
+    const p = provider(store, scriptedRefresher(() => ROTATED)); // waits 300 ms for the lock
+    const startedAt = Date.now();
+    const results = await Promise.allSettled(Array.from({ length: 5 }, () => p.getAccessToken()));
+    other.release();
+    for (const result of results) expect(result).toMatchObject({ reason: { name: "CredentialLockBusyError" } });
+    expect(Date.now() - startedAt).toBeLessThan(900);
+    expect(await p.getAccessToken()).toBe("fresh-a");
+  });
+
+  it("the signal of a waiting call ends its wait at once, and neither the running call nor the queue", async () => {
+    const store = freshStore(collapsedV1());
+    const { calls, refresher, sent } = manualRefresher();
+    const p = provider(store, refresher);
+    const first = p.getAccessToken();
+    await sent(1);
+    const controller = new AbortController();
+    const waiting = p.getAccessToken({ signal: controller.signal });
+    const last = p.getAccessToken();
+    await settle();
+    controller.abort(new Error("the user left"));
+    await expect(waiting).rejects.toThrow("the user left"); // the first request has no answer yet
+    expect(calls[0]!.signal).toBeUndefined();
+
+    calls[0]!.answer(ROTATED);
+    expect(await Promise.all([first, last])).toEqual(["fresh-a", "fresh-a"]);
+    expect(calls).toHaveLength(1);
+  });
+
+  it("the wait does not count in readTimeoutMs", async () => {
+    const store = freshStore(collapsedV1());
+    const limits: Array<number | undefined> = [];
+    const read = store.readStateAsync.bind(store);
+    store.readStateAsync = (options, known) => (limits.push(options?.timeoutMs), read(options, known));
+    const { calls, refresher, sent } = manualRefresher();
+    const p = provider(store, refresher);
+    const first = p.getAccessToken();
+    await sent(1);
+    limits.length = 0;
+    const second = p.getAccessToken({ readTimeoutMs: 5_000 });
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    calls[0]!.answer(ROTATED);
+    expect(await Promise.all([first, second])).toEqual(["fresh-a", "fresh-a"]);
+    expect(limits).toHaveLength(2);
+    expect(limits[1]).toBeGreaterThan(4_800);
+  });
+
+  it("a call made from inside a refresh fails, it does not deadlock", async () => {
+    const store = freshStore(collapsedV1());
+    let nested: unknown;
+    const refresher: TokenRefresher = {
+      refresh: async () => {
+        nested ??= await p.getAccessToken().catch((err: unknown) => err);
+        return ROTATED;
+      },
+    };
+    const p = provider(store, refresher);
+    expect(await p.getAccessToken()).toBe("fresh-a");
+    expect(nested).toBeInstanceOf(LoginRequiredError); // rule 6: this refresh is the attempt
+  });
+
+  it("a telemetry handler that asks for the token of the dead family gets the verdict", async () => {
+    const store = freshStore(collapsedV1());
+    let nested: Promise<unknown> | undefined;
+    const p = provider(store, scriptedRefresher(() => EXPIRED), {
+      fallbackClientIds: [],
+      onTelemetry: () => (nested = p.getAccessToken().catch((err: unknown) => err)),
+    });
+    await expect(p.getAccessToken()).rejects.toThrow(/no longer valid/);
+    expect(await nested).toMatchObject({ message: expect.stringMatching(/no longer valid/) });
+  });
+});
+
+describe("a refresh the caller aborted (DEV-1327)", () => {
+  /** The server's side of it: the abort comes when the token has been rotated already, under the sibling plugin's id. */
+  async function abortedAfterRotation(seed: MachineCredentials, answerToAbort?: TokenRefreshResult | Error) {
+    const clock = { now: NOW };
+    const store = freshStore(seed);
+    const controller = new AbortController();
+    const refresher = scriptedRefresher((r) => {
+      if (r.clientId !== "unity-mcp-plugin") return MISMATCH;
+      if (controller.signal.aborted) return ROTATED;
+      controller.abort(new Error("the user left"));
+      if (answerToAbort instanceof Error) throw answerToAbort;
+      return answerToAbort ?? { ok: false, reason: "This operation was aborted", transient: true };
+    });
+    const p = provider(store, refresher, { clock: () => clock.now });
+    const outcome = await p.getAccessToken({ signal: controller.signal }).catch((err: unknown) => err);
+    return { clock, store, refresher, p, outcome };
+  }
+
+  it.each([
+    ["answers transient", undefined],
+    ["answers transient: false", { ok: false, reason: "This operation was aborted", transient: false }],
+    ["throws", new Error("This operation was aborted")],
+  ] as Array<[string, TokenRefreshResult | Error | undefined]>)(
+    "rejects with the signal's reason, and after 5 s the same token goes out under the same client id (refresher %s)",
+    async (_name, answer) => {
+      const { clock, refresher, p, outcome } = await abortedAfterRotation(collapsedV1(), answer);
+      expect(outcome).toMatchObject({ message: "the user left" });
+      expect(refresher.calls).toHaveLength(2); // the mismatch and the aborted one: no retry behind the caller's back
+
+      clock.now += TRANSIENT_REFRESH_COOLDOWN_MS - 1;
+      await expect(p.getAccessToken()).rejects.toThrow(/failed temporarily .*retry shortly/);
+      expect(refresher.calls).toHaveLength(2);
+
+      clock.now += 1;
+      expect(await p.getAccessToken()).toBe("fresh-a");
+      expect(refresher.calls.slice(2).map((c) => [c.clientId, c.refreshToken])).toEqual([["unity-mcp-plugin", "old-r"]]);
+    },
+  );
+
+  it("returns the current token while it is valid; refresh() rejects with the reason", async () => {
+    const { outcome } = await abortedAfterRotation({ ...collapsedV1(), expiresAt: iso(30_000) });
+    expect(outcome).toBe("old-a");
+
+    const { calls, refresher, sent } = manualRefresher();
+    const p = provider(freshStore(collapsedV1()), refresher);
+    const controller = new AbortController();
+    const refreshing = p.refresh({ signal: controller.signal });
+    await sent(1);
+    controller.abort(new Error("the user left"));
+    await expect(refreshing).rejects.toThrow("the user left");
+    expect(calls).toHaveLength(1);
+  });
+
+  it("an abort after the server refused the token does not undo the verdict", async () => {
+    const store = freshStore(collapsedV1());
+    const controller = new AbortController();
+    const refresher = scriptedRefresher(() => {
+      controller.abort();
+      return EXPIRED;
+    });
+    const p = provider(store, refresher);
+    await expect(p.getAccessToken({ signal: controller.signal })).rejects.toThrow(/no longer valid/);
+    expect(fs.existsSync(memoPath(store))).toBe(true);
+    await expect(p.getAccessToken()).rejects.toThrow(/no longer valid/);
+    expect(refresher.calls).toHaveLength(1);
+  });
+
+  it("aborted before anything was sent, it sends nothing and holds the next call back for nothing", async () => {
+    const store = freshStore(collapsedV1());
+    const refresher = scriptedRefresher(() => ROTATED);
+    const p = provider(store, refresher);
+    await expect(p.getAccessToken({ signal: AbortSignal.abort(new Error("the user left")) })).rejects.toThrow("the user left");
+    expect(refresher.calls).toHaveLength(0);
+    expect(await p.getAccessToken()).toBe("fresh-a");
+  });
+
+  it("aborted while another process holds the lock, it rejects with the reason, not with busy", async () => {
+    const store = freshStore(collapsedV1());
+    const other = new MachineCredentialLock(store.baseDirectory);
+    await other.acquire();
+    const refresher = scriptedRefresher(() => ROTATED);
+    const controller = new AbortController();
+    const call = provider(store, refresher).getAccessToken({ signal: controller.signal });
+    setTimeout(() => controller.abort(new Error("the user left")), 30);
+    await expect(call).rejects.toThrow("the user left");
+    other.release();
+    expect(refresher.calls).toHaveLength(0);
+  });
+
+  it("a call that waited for an aborted one does the retry, one request for all that waited", async () => {
+    const { calls, refresher, sent } = manualRefresher();
+    const p = provider(freshStore(collapsedV1()), refresher);
+    const controller = new AbortController();
+    const first = p.getAccessToken({ signal: controller.signal }).catch((err: unknown) => err);
+    await sent(1);
+    const waiting = Promise.all([p.getAccessToken(), p.refresh()]);
+    controller.abort();
+    await sent(2);
+    calls[1]!.answer(ROTATED);
+    const [second, third] = await waiting;
+    expect([second, third.accessToken]).toEqual(["fresh-a", "fresh-a"]);
+    expect(await first).toBe(controller.signal.reason);
+    expect(calls.map((c) => [c.clientId, c.refreshToken])).toEqual([["unity-mcp-cli", "old-r"], ["unity-mcp-cli", "old-r"]]);
+  });
+
+  it("aborted in the pause before its own retry, it leaves that retry to the call that waited", async () => {
+    const { calls, refresher, sent } = manualRefresher();
+    const p = provider(freshStore(collapsedV1()), refresher, { transientRetryDelayMs: 50 });
+    const controller = new AbortController();
+    const first = p.getAccessToken({ signal: controller.signal }).catch((err: unknown) => err);
+    await sent(1);
+    const second = p.getAccessToken();
+    calls[0]!.answer(NETWORK_DOWN);
+    await settle();
+    controller.abort();
+    await sent(2);
+    calls[1]!.answer(ROTATED);
+    expect(await second).toBe("fresh-a");
+    expect(await first).toBe(controller.signal.reason);
+  });
+
+  it("a waiting call that needs no new token does not pass the abort on to the next one", async () => {
+    const { calls, refresher, sent } = manualRefresher();
+    const p = provider(freshStore({ ...collapsedV1(), expiresAt: iso(30_000) }), refresher);
+    const controller = new AbortController();
+    const first = p.getAccessToken({ signal: controller.signal });
+    await sent(1);
+    const second = p.getAccessToken();
+    const third = p.refresh();
+    controller.abort();
+    await sent(2);
+    calls[1]!.answer(ROTATED);
+    expect([await first, await second, (await third).accessToken]).toEqual(["old-a", "old-a", "fresh-a"]);
+  });
+
+  it("a call that waited for an aborted one with a still-valid token returns it without a request", async () => {
+    const { calls, refresher, sent } = manualRefresher();
+    const p = provider(freshStore({ ...collapsedV1(), expiresAt: iso(30_000) }), refresher);
+    const controller = new AbortController();
+    const first = p.getAccessToken({ signal: controller.signal });
+    await sent(1);
+    const second = p.getAccessToken();
+    controller.abort();
+    expect(await Promise.all([first, second])).toEqual(["old-a", "old-a"]);
+    expect(calls).toHaveLength(1);
   });
 });
