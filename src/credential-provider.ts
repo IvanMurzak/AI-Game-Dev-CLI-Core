@@ -35,7 +35,9 @@ import {
  *     already refreshed is adopted without a network call) → refresh (≤15 s) → write → release.
  *     Overlapping calls that need a refresh run one after another, in the order they came
  *     ({@link inTurn}); one that waited takes over what the call before it got:
- *     the new token, or the failure.
+ *     the new token, or the failure. A {@link refresh} that comes after such a renewal has ended
+ *     takes it over too, when its caller names the token the server rejected
+ *     ({@link CredentialRefreshOptions.rejectedAccessToken}).
  *  2. The refresh request presents the **family's stored `clientId`** (04 §1/D8). The component
  *     default (`defaultClientId` option) is used ONLY when the family stores none — the
  *     `families.legacy` case (§3.7, status-quo behavior) — never over a stored id.
@@ -204,7 +206,7 @@ export interface MachineCredentialProviderOptions {
   persistDeadFamilyMemo?: boolean;
 }
 
-/** Options of {@link MachineCredentialProvider.getAccessToken} and {@link MachineCredentialProvider.refresh}. */
+/** Options of {@link MachineCredentialProvider.getAccessToken}; {@link MachineCredentialProvider.refresh} takes one more. */
 export interface CredentialCallOptions {
   family?: CredentialPlane;
   /** Ends the wait for the saved sign-in, for an earlier call of this provider and for the refresh request. */
@@ -216,6 +218,16 @@ export interface CredentialCallOptions {
    * call of this provider is not counted.
    */
   readTimeoutMs?: number;
+}
+
+/** Options of {@link MachineCredentialProvider.refresh}. */
+export interface CredentialRefreshOptions extends CredentialCallOptions {
+  /**
+   * The access token the server answered with a 401. When another one is saved by now, the call returns that one
+   * instead of renewing it again. Without this the call cannot tell "already renewed" from "the new one was
+   * rejected too", and always asks the server for a new token, at most once per skew window (rule 6).
+   */
+  rejectedAccessToken?: string;
 }
 
 /**
@@ -474,21 +486,36 @@ export class MachineCredentialProvider {
    * family-revoke), {@link CredentialLockBusyError} on a contended lock (retry later), and
    * {@link MachineCredentialStoreUnreadableError} on an unreadable store or, as {@link getAccessToken},
    * a read that timed out. `signal` works as there.
+   *
+   * With `rejectedAccessToken`, a different token that is already saved is returned without a request, also when
+   * its family has no refresh token. One about to expire is renewed first, and returned when that fails.
    */
   async refresh(
-    options: CredentialCallOptions = {},
+    options: CredentialRefreshOptions = {},
   ): Promise<MachineCredentials> {
     const plane = options.family ?? "plugin";
     const reads = new SignInReads(this._store, options.signal, options.readTimeoutMs);
     const current = await this.readOrThrowLoginRequired(reads);
     const resolved = current === null ? null : this.resolvePlane(current, plane);
-    if (!resolved?.family.refreshToken) {
+    const rejected = options.rejectedAccessToken;
+    const alreadyRenewed = (family: MachineTokenFamily) => !!rejected && this.hasOtherLiveToken(family, rejected);
+    if (current && resolved && alreadyRenewed(resolved.family)) {
+      if (!resolved.family.refreshToken || !this.shouldRefresh(resolved.family)) {
+        options.signal?.throwIfAborted();
+        return this.servedDocument(current, resolved.family);
+      }
+    }
+    if (!current || !resolved?.family.refreshToken) {
       throw new LoginRequiredError("no refresh token");
     }
 
-    const outcome = await this.refreshInTurn(plane, resolved, reads, () => true);
+    const outcome = await this.refreshInTurn(plane, resolved, reads, (family) => !alreadyRenewed(family));
     if (outcome.kind === "refreshed" || outcome.kind === "adopted") {
       return this.servedDocument(outcome.document, outcome.family);
+    }
+    // As in getAccessToken, a token that still works is better than an error; but an aborted refresh() rejects.
+    if (alreadyRenewed(resolved.family) && !options.signal?.aborted) {
+      return this.servedDocument(current, resolved.family);
     }
     throw this.failureToError(outcome, options.signal);
   }
@@ -519,10 +546,10 @@ export class MachineCredentialProvider {
         if (state.status === "unreadable") return { kind: "unreadable", error: unreadableError(state) };
         const now = state.status === "ok" && state.credentials ? this.resolvePlane(state.credentials, plane) : null;
         if (state.status !== "ok" || now === null) return { kind: "failed", reason: "not signed in" };
-        if (now.family.accessToken && now.family.accessToken !== family.accessToken) {
+        if (this.hasOtherLiveToken(now.family, family.accessToken)) {
           const adopted: RefreshOutcome = { kind: "adopted", family: now.family, document: state.credentials };
           if (!this.shouldRefresh(now.family)) return adopted;
-          if (!this.isExpired(now.family)) renewed = adopted; // short-lived: good enough when no newer one comes
+          renewed = adopted; // short-lived: good enough when no newer one comes
         }
         ({ name, family } = now);
         const [own, busy] = [lastFailures.get(name), lastFailures.get("busy")];
@@ -1017,6 +1044,11 @@ export class MachineCredentialProvider {
     const expiresAtMs = this.parseExpiry(family.expiresAt);
     if (expiresAtMs == null) return false;
     return expiresAtMs <= this._clock();
+  }
+
+  /** Whether `family` holds an access token other than `known`, the one the caller cannot use, and it has not expired. */
+  private hasOtherLiveToken(family: MachineTokenFamily, known: string | undefined): boolean {
+    return !!family.accessToken && family.accessToken !== known && !this.isExpired(family);
   }
 
   private parseExpiry(expiresAt: string | undefined): number | null {

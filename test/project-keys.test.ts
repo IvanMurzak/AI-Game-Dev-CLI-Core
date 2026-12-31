@@ -425,6 +425,29 @@ describe("getOrMintProjectKey — the §6 get-or-mint rule", () => {
     expect(transport.mints.map((m) => m.accessToken)).toEqual([AGENT_TOKEN, "fresh-agent"]);
   });
 
+  it("a mint 401 with a token that was renewed meanwhile retries with the saved one, without a refresh (DEV-1331)", async () => {
+    let refreshes = 0;
+    const refresher: TokenRefresher = {
+      refresh: async () => {
+        refreshes++;
+        return { ok: true, accessToken: "fresh-agent", refreshToken: "rt2", expiresAt: FAR };
+      },
+    };
+    const { credentials, store } = setup(signedInDoc(), refresher);
+    const transport = fakeTransport({
+      mint: (req, n) => {
+        if (n > 1) return { ok: true, minted: { key: "agd_pk_retry", keyId: "k2", pin: req.pin, createdAt: "t" } };
+        const agent = credentials.store.read()!.families!.agent!;
+        credentials.store.writeFamily("agent", { ...agent, accessToken: "peer-agent", refreshToken: "rt-peer" });
+        return { ok: false, status: 401, reason: "HTTP 401" };
+      },
+    });
+    const res = await getOrMintProjectKey({ pin: PIN, engine: "unity", issuer: ISSUER, credentials, store, transport });
+    expect(res).toMatchObject({ kind: "ok", key: "agd_pk_retry" });
+    expect(transport.mints.map((m) => m.accessToken)).toEqual([AGENT_TOKEN, "peer-agent"]);
+    expect(refreshes).toBe(0);
+  });
+
   it("a mint failure is an error result and leaves the cache untouched", async () => {
     const { credentials, store } = setup();
     const transport = fakeTransport({ mint: () => ({ ok: false, status: 503, reason: "HTTP 503" }) });
