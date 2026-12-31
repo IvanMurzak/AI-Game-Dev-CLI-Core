@@ -466,7 +466,7 @@ async function readJson(response: Response): Promise<Record<string, unknown> | n
 
 /** Inputs to {@link getOrMintProjectKey} / {@link regenerateProjectKey}. */
 export interface GetOrMintProjectKeyOptions {
-  /** Limit for reading the saved sign-in, for each step that reads it (up to three, twice when the sign-in changes meanwhile); as in `CredentialCallOptions`. */
+  /** Limit for reading the saved sign-in, for each of the up to three steps that read it; as in `CredentialCallOptions`. */
   readTimeoutMs?: number;
   /** The v2 routing pin (8 hex). */
   pin: string;
@@ -529,145 +529,128 @@ export async function regenerateProjectKey(options: GetOrMintProjectKeyOptions):
 
 async function resolveProjectKey(options: GetOrMintProjectKeyOptions, forceMint: boolean): Promise<ProjectKeyResult> {
   try {
-    // Started over once, for the new sign-in; one that keeps changing is left to the user.
-    return (
-      (await tryResolveProjectKey(options, forceMint)) ??
-      (await tryResolveProjectKey(options, forceMint)) ?? {
-        kind: "error",
-        reason: "minting a project key failed: the saved sign-in changed meanwhile; try again",
-      }
-    );
-  } catch (err) {
-    return { kind: "error", reason: errorMessage(err) };
-  }
-}
+    const pin = normalizePin(options.pin);
+    const store = options.store ?? new ProjectKeyStore(options.credentials.store.baseDirectory);
+    const transport = options.transport ?? new HttpProjectKeyTransport();
 
-/**
- * One try for the account that is signed in at its start. `undefined`: another account or server was signed in
- * meanwhile. Its token was not sent and nothing was minted or cached.
- */
-async function tryResolveProjectKey(options: GetOrMintProjectKeyOptions, forceMint: boolean): Promise<ProjectKeyResult | undefined> {
-  const pin = normalizePin(options.pin);
-  const store = options.store ?? new ProjectKeyStore(options.credentials.store.baseDirectory);
-  const transport = options.transport ?? new HttpProjectKeyTransport();
+    const atStart = await currentLogin(options.credentials, options.issuer, options.readTimeoutMs);
+    if (atStart.kind === "no-login") return atStart;
 
-  const login = await currentLogin(options.credentials, options.issuer, options.readTimeoutMs);
-  if (login.kind === "no-login") return login;
-
-  // Reuse needs only the account identity + the key's own validity — never the access token, so
-  // a near-expiry machine token does not trigger a refresh round-trip here.
-  const cached = store.get(options.issuer, pin);
-  if (!forceMint) {
-    if (cached && login.sub !== undefined && cached.sub === login.sub) {
-      const verdict = await transport.validate(options.issuer, cached.key, pin);
-      if (verdict !== "invalid") {
-        return { kind: "ok", key: cached.key, keyId: cached.keyId, pin, source: "reused", warnings: [] };
+    // Reuse needs only the account identity + the key's own validity — never the access token, so
+    // a near-expiry machine token does not trigger a refresh round-trip here.
+    const cached = store.get(options.issuer, pin);
+    if (!forceMint) {
+      if (cached && atStart.sub !== undefined && cached.sub === atStart.sub) {
+        const verdict = await transport.validate(options.issuer, cached.key, pin);
+        if (verdict !== "invalid") {
+          return { kind: "ok", key: cached.key, keyId: cached.keyId, pin, source: "reused", warnings: [] };
+        }
       }
     }
-  }
 
-  // Every token below comes from a new read of the store, so each is checked before it is sent.
-  const sameLogin = (document: MachineCredentials): boolean => {
-    const now = loginOf(document, options.issuer);
-    return now.kind === "ok" && now.sub === login.sub;
-  };
-  let current: MachineCredentials & { accessToken: string };
-  try {
-    current = await options.credentials.getCredentials({ family: "plugin", readTimeoutMs: options.readTimeoutMs });
-  } catch (err) {
-    return noLogin(errorMessage(err), (err as LoginRequiredError).codecFailure);
-  }
-  if (!sameLogin(current)) return undefined;
-  const { accessToken } = current;
-  const request: ProjectKeyMintRequest = {
-    issuer: options.issuer,
-    accessToken,
-    pin,
-    engine: options.engine,
-    machineName: options.machineName ?? os.hostname(),
-    label: options.label,
-  };
-  let mintToken = accessToken;
-  let minted = await transport.mint(request);
-  if (!minted.ok && minted.status === 401) {
-    // Reactive: the access token was rejected — refresh once and retry with the rotated token.
-    let refreshed: MachineCredentials | undefined;
+    let current: MachineCredentials & { accessToken: string };
     try {
-      refreshed = await options.credentials.refresh({
-        family: "plugin",
-        readTimeoutMs: options.readTimeoutMs,
-        rejectedAccessToken: accessToken,
-      });
+      current = await options.credentials.getCredentials({ family: "plugin", readTimeoutMs: options.readTimeoutMs });
     } catch (err) {
-      if (isSignInReadTimeout(err)) return noLogin(errorMessage(err), "timeout");
+      return noLogin(errorMessage(err), (err as LoginRequiredError).codecFailure);
     }
-    if (refreshed?.accessToken) {
-      if (!sameLogin(refreshed)) return undefined;
-      mintToken = refreshed.accessToken;
-      minted = await transport.mint({ ...request, accessToken: mintToken });
-    }
-  }
-  if (!minted.ok) return { kind: "error", reason: `minting a project key failed: ${minted.reason}` };
-
-  const warnings: string[] = [];
-  let cachedNewKey = true;
-  try {
-    // The read-merge-write runs under the machine store lock (credentials.lock — shared with the
-    // C# plugin), so two concurrent writers cannot drop each other's entries. In turn: a refresh of
-    // the same provider may hold that lock object, which is not reentrant.
-    const { lock } = options.credentials;
-    await inTurn(lock, () => lock.withLock(() => store.put({
-      key: minted.minted.key,
-      keyId: minted.minted.keyId,
+    // Another account or server may be signed in since the last read, so `login` always comes from the document
+    // that holds the token: a token of another server is not sent, and the key belongs to the account that minted it.
+    let login = loginOf(current, options.issuer);
+    if (login.kind === "no-login") return login;
+    let request: ProjectKeyMintRequest = {
+      issuer: options.issuer,
+      accessToken: current.accessToken,
       pin,
-      issuer: issuerOrigin(options.issuer),
-      sub: login.sub,
       engine: options.engine,
-      createdAt: minted.minted.createdAt,
-    })));
+      machineName: options.machineName ?? os.hostname(),
+      label: options.label,
+    };
+    let minted = await transport.mint(request);
+    if (!minted.ok && minted.status === 401) {
+      // Reactive: the access token was rejected — refresh once and retry with the rotated token.
+      let refreshed: MachineCredentials | undefined;
+      try {
+        refreshed = await options.credentials.refresh({
+          family: "plugin",
+          readTimeoutMs: options.readTimeoutMs,
+          rejectedAccessToken: request.accessToken,
+        });
+      } catch (err) {
+        if (isSignInReadTimeout(err)) return noLogin(errorMessage(err), "timeout");
+      }
+      if (refreshed?.accessToken) {
+        login = loginOf(refreshed, options.issuer);
+        if (login.kind === "no-login") return login;
+        request = { ...request, accessToken: refreshed.accessToken };
+        minted = await transport.mint(request);
+      }
+    }
+    if (!minted.ok) return { kind: "error", reason: `minting a project key failed: ${minted.reason}` };
+    const { sub } = login;
+
+    const warnings: string[] = [];
+    let cachedNewKey = true;
+    try {
+      // The read-merge-write runs under the machine store lock (credentials.lock — shared with the
+      // C# plugin), so two concurrent writers cannot drop each other's entries. In turn: a refresh of
+      // the same provider may hold that lock object, which is not reentrant.
+      const { lock } = options.credentials;
+      await inTurn(lock, () => lock.withLock(() => store.put({
+        key: minted.minted.key,
+        keyId: minted.minted.keyId,
+        pin,
+        issuer: issuerOrigin(options.issuer),
+        sub,
+        engine: options.engine,
+        createdAt: minted.minted.createdAt,
+      })));
+    } catch (err) {
+      cachedNewKey = false;
+      warnings.push(
+        `The project key was minted but could not be cached: ${errorMessage(err)}. ` +
+          "Until that is fixed, every setup-mcp mints a new key.",
+      );
+    }
+    const newKeyId = minted.minted.keyId;
+    // Revoke only a key this regenerate actually REPLACED: the new key is cached (else the cache still
+    // points at the old one), and the old entry belongs to the signed-in account (another account's
+    // key is not ours to revoke with our token) and names a real id other than the new one.
+    const previousKeyId =
+      forceMint &&
+      cachedNewKey &&
+      cached &&
+      sub !== undefined &&
+      cached.sub === sub &&
+      typeof cached.keyId === "string" &&
+      cached.keyId !== "" &&
+      cached.keyId !== newKeyId
+        ? cached.keyId
+        : undefined;
+    const revokePrevious =
+      previousKeyId === undefined
+        ? undefined
+        : async (): Promise<string | undefined> => {
+            const revoked = await transport
+              .revoke(options.issuer, request.accessToken, previousKeyId)
+              .catch((err: unknown) => ({ ok: false as const, status: 0, reason: String(err) }));
+            return revoked.ok
+              ? undefined
+              : `The previous project key (id ${previousKeyId}) could not be revoked (${revoked.reason}) — revoke it from your account page.`;
+          };
+    return {
+      kind: "ok",
+      key: minted.minted.key,
+      keyId: newKeyId,
+      pin,
+      source: "minted",
+      warnings,
+      revokePrevious,
+      previousKey: revokePrevious ? cached?.key : undefined,
+    };
   } catch (err) {
-    cachedNewKey = false;
-    warnings.push(
-      `The project key was minted but could not be cached: ${errorMessage(err)}. ` +
-        "Until that is fixed, every setup-mcp mints a new key.",
-    );
+    return { kind: "error", reason: err instanceof Error ? err.message : String(err) };
   }
-  const newKeyId = minted.minted.keyId;
-  // Revoke only a key this regenerate actually REPLACED: the new key is cached (else the cache still
-  // points at the old one), and the old entry belongs to the signed-in account (another account's
-  // key is not ours to revoke with our token) and names a real id other than the new one.
-  const previousKeyId =
-    forceMint &&
-    cachedNewKey &&
-    cached &&
-    login.sub !== undefined &&
-    cached.sub === login.sub &&
-    typeof cached.keyId === "string" &&
-    cached.keyId !== "" &&
-    cached.keyId !== newKeyId
-      ? cached.keyId
-      : undefined;
-  const revokePrevious =
-    previousKeyId === undefined
-      ? undefined
-      : async (): Promise<string | undefined> => {
-          const revoked = await transport
-            .revoke(options.issuer, mintToken, previousKeyId)
-            .catch((err: unknown) => ({ ok: false as const, status: 0, reason: String(err) }));
-          return revoked.ok
-            ? undefined
-            : `The previous project key (id ${previousKeyId}) could not be revoked (${revoked.reason}) — revoke it from your account page.`;
-        };
-  return {
-    kind: "ok",
-    key: minted.minted.key,
-    keyId: newKeyId,
-    pin,
-    source: "minted",
-    warnings,
-    revokePrevious,
-    previousKey: revokePrevious ? cached?.key : undefined,
-  };
 }
 
 const noLogin = (reason: string, codecFailure?: CredentialCodecFailure): Extract<ProjectKeyResult, { kind: "no-login" }> => ({

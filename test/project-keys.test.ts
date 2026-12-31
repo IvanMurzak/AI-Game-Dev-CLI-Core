@@ -598,37 +598,38 @@ describe("getOrMintProjectKey — the §6 get-or-mint rule", () => {
   });
 
   describe("another sign-in is saved while the call runs (DEV-1333)", () => {
-    const BOB_TOKEN = jwt("usr_bob", "agent");
-    const signInAs = (credentials: MachineCredentialProvider, accessToken: string, overrides: Partial<MachineCredentials> = {}) =>
-      credentials.store.write(
-        signedInDoc({ families: { agent: { accessToken, refreshToken: `rt-${accessToken}`, expiresAt: FAR, clientId: "agd-app" } }, ...overrides }),
-      );
-    /** Refuses every token but `accepted`; `onRefused` runs before the 401 is returned. */
-    const refusing = (onRefused: (n: number) => void, accepted?: string, validate?: ProjectKeyValidation) =>
+    const BOB = signedInAs(jwt("usr_bob", "agent"));
+    // The same account: only the server tells the two sign-ins apart.
+    const STAGING = signedInAs(jwt("usr_alice", "staging"), "https://staging.ai-game.dev");
+    const call = { pin: PIN, engine: "unity", issuer: ISSUER } as const;
+
+    function signedInAs(accessToken: string, serverTarget = ISSUER) {
+      return { accessToken, doc: signedInDoc({ serverTarget, families: { agent: { accessToken, refreshToken: "rt-new", expiresAt: FAR } } }) };
+    }
+
+    /** Accepts Bob's token only; `onRefused` runs before the 401 for any other one is returned. */
+    const bobOnly = (onRefused: () => void = () => {}) =>
       fakeTransport({
-        validate,
-        mint: (req, n) => {
-          if (req.accessToken === accepted) return { ok: true, minted: { key: "agd_pk_bob", keyId: "k-bob", pin: req.pin, createdAt: "t" } };
-          onRefused(n);
+        mint: (req) => {
+          if (req.accessToken === BOB.accessToken) return { ok: true, minted: { key: "agd_pk_bob", keyId: "k-bob", pin: req.pin, createdAt: "t" } };
+          onRefused();
           return { ok: false, status: 401, reason: "HTTP 401" };
         },
       });
-    const call = { pin: PIN, engine: "unity", issuer: ISSUER } as const;
 
     it("another account during a refused mint: the key is cached as the new account's", async () => {
       const { credentials, store } = setup();
-      const transport = refusing(() => signInAs(credentials, BOB_TOKEN), BOB_TOKEN);
+      const transport = bobOnly(() => credentials.store.write(BOB.doc));
       const res = await getOrMintProjectKey({ ...call, credentials, store, transport });
       expect(res).toMatchObject({ kind: "ok", key: "agd_pk_bob", source: "minted" });
       expect(store.get(ISSUER, PIN)).toMatchObject({ key: "agd_pk_bob", sub: "usr_bob" });
-      expect(transport.mints.map((m) => m.accessToken)).toEqual([AGENT_TOKEN, BOB_TOKEN]);
+      expect(transport.mints.map((m) => m.accessToken)).toEqual([AGENT_TOKEN, BOB.accessToken]);
     });
 
     it("regenerate: the old account's key is not revoked with the new account's token", async () => {
       const { credentials, store } = setup();
       seedCache(store);
-      const transport = refusing(() => signInAs(credentials, BOB_TOKEN), BOB_TOKEN);
-      const res = await regenerateProjectKey({ ...call, credentials, store, transport });
+      const res = await regenerateProjectKey({ ...call, credentials, store, transport: bobOnly(() => credentials.store.write(BOB.doc)) });
       expect(res).toMatchObject({ kind: "ok", key: "agd_pk_bob" });
       expect(res.kind === "ok" && res.revokePrevious).toBeUndefined();
       expect(res.kind === "ok" && res.previousKey).toBeUndefined();
@@ -636,9 +637,7 @@ describe("getOrMintProjectKey — the §6 get-or-mint rule", () => {
 
     it("another server during a refused mint: its token is not sent to this issuer", async () => {
       const { credentials, store } = setup();
-      // The same account: only the server tells the two sign-ins apart.
-      const staging = jwt("usr_alice", "staging");
-      const transport = refusing(() => signInAs(credentials, staging, { serverTarget: "https://staging.ai-game.dev" }));
+      const transport = bobOnly(() => credentials.store.write(STAGING.doc));
       const res = await getOrMintProjectKey({ ...call, credentials, store, transport });
       expect(res).toMatchObject({ kind: "no-login", reason: expect.stringContaining("staging.ai-game.dev") });
       expect(transport.mints.map((m) => m.accessToken)).toEqual([AGENT_TOKEN]);
@@ -646,30 +645,20 @@ describe("getOrMintProjectKey — the §6 get-or-mint rule", () => {
     });
 
     it.each([
-      ["account", BOB_TOKEN, {}],
-      ["server", jwt("usr_alice", "staging"), { serverTarget: "https://staging.ai-game.dev" }],
-    ])("another %s while the cached key is validated: the first mint is checked too", async (what, token, overrides) => {
+      { what: "account", next: BOB, kind: "ok", minted: [BOB.accessToken], cachedAs: "usr_bob" },
+      { what: "server", next: STAGING, kind: "no-login", minted: [], cachedAs: "usr_alice" },
+    ])("another $what while the cached key is validated: the first mint uses the new sign-in or none", async ({ next, kind, minted, cachedAs }) => {
       const { credentials, store } = setup();
       seedCache(store);
-      const transport = refusing(() => {}, BOB_TOKEN, "invalid");
-      const validate = transport.validate.bind(transport);
-      transport.validate = async (...args) => {
-        signInAs(credentials, token, overrides);
-        return validate(...args);
+      const transport = bobOnly();
+      transport.validate = async () => {
+        credentials.store.write(next.doc);
+        return "invalid";
       };
       const res = await getOrMintProjectKey({ ...call, credentials, store, transport });
-      expect(res.kind).toBe(what === "account" ? "ok" : "no-login");
-      expect(transport.mints.map((m) => m.accessToken)).toEqual(what === "account" ? [BOB_TOKEN] : []);
-      expect(store.get(ISSUER, PIN)?.sub).toBe(what === "account" ? "usr_bob" : "usr_alice");
-    });
-
-    it("a sign-in that changes at every try ends in an error that says to try again", async () => {
-      const { credentials, store } = setup();
-      const transport = refusing((n) => signInAs(credentials, jwt(`usr_${n}`, "agent")));
-      const res = await getOrMintProjectKey({ ...call, credentials, store, transport });
-      expect(res).toMatchObject({ kind: "error", reason: expect.stringContaining("try again") });
-      expect(transport.mints).toHaveLength(2);
-      expect(store.get(ISSUER, PIN)).toBeUndefined();
+      expect(res.kind).toBe(kind);
+      expect(transport.mints.map((m) => m.accessToken)).toEqual(minted);
+      expect(store.get(ISSUER, PIN)?.sub).toBe(cachedAs);
     });
   });
 });
