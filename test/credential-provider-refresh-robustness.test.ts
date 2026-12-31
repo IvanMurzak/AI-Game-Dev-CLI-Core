@@ -729,3 +729,176 @@ describe("a refresh the caller aborted (DEV-1327)", () => {
     expect(calls).toHaveLength(1);
   });
 });
+
+describe("refresh() told which token the server rejected (DEV-1331)", () => {
+  const RATE_LIMITED = /refresh already attempted for this family within the current skew window/;
+  const REJECTED = { rejectedAccessToken: "old-a" };
+  /** The sign-in after another call or process renewed `old-a`. */
+  const renewed = (expiresIn: number): MachineCredentials => ({
+    ...collapsedV1(),
+    accessToken: "new-a",
+    refreshToken: "new-r",
+    expiresAt: iso(expiresIn),
+  });
+
+  it("two calls one after the other with the same rejected token: one request, both get the new token", async () => {
+    const store = freshStore({ ...collapsedV1(), expiresAt: iso(3_600_000) });
+    const refresher = scriptedRefresher(() => ROTATED);
+    const p = provider(store, refresher);
+
+    expect((await p.refresh(REJECTED)).accessToken).toBe("fresh-a");
+    expect(await p.refresh(REJECTED)).toMatchObject({ accessToken: "fresh-a", refreshToken: "fresh-r" });
+    expect(refresher.calls).toHaveLength(1);
+  });
+
+  it("the new token rejected too still meets the limit of one refresh per skew window", async () => {
+    const refresher = scriptedRefresher(() => ROTATED);
+    const p = provider(freshStore(collapsedV1()), refresher);
+
+    await p.refresh(REJECTED);
+    await expect(p.refresh({ rejectedAccessToken: "fresh-a" })).rejects.toThrow(RATE_LIMITED);
+    expect(refresher.calls).toHaveLength(1);
+  });
+
+  it.each([
+    ["no option", {}],
+    ["an empty token", { rejectedAccessToken: "" }],
+  ])("%s: the second call fails as before", async (_name, options) => {
+    const refresher = scriptedRefresher(() => ROTATED);
+    const p = provider(freshStore(collapsedV1()), refresher);
+
+    await p.refresh(options);
+    await expect(p.refresh(options)).rejects.toThrow(RATE_LIMITED);
+    expect(refresher.calls).toHaveLength(1);
+  });
+
+  it.each([
+    ["with a known expiry", iso(3_600_000)],
+    ["with an unknown expiry", undefined],
+  ])("a token another process renewed, %s, is returned without a request", async (_name, expiresAt) => {
+    const store = freshStore({ ...collapsedV1(), expiresAt: iso(3_600_000) });
+    const refresher = scriptedRefresher(() => ROTATED);
+    const p = provider(store, refresher);
+    expect(await p.getAccessToken()).toBe("old-a");
+    new MachineCredentialStore(store.baseDirectory, identityCredentialCodec).writeFamily("legacy", {
+      accessToken: "peer-a",
+      refreshToken: "peer-r",
+      ...(expiresAt && { expiresAt }),
+    });
+
+    expect((await p.refresh(REJECTED)).accessToken).toBe("peer-a");
+    expect(refresher.calls).toHaveLength(0);
+  });
+
+  it("serves the family of the plane, not the plugin-plane mirror", async () => {
+    const family = (name: string) => ({ accessToken: `${name}-a`, refreshToken: `${name}-r`, expiresAt: iso(3_600_000), clientId: name });
+    const store = freshStore({ version: 2, families: { agent: family("agent"), plugin: family("plugin") } });
+    const p = provider(store, scriptedRefresher(() => ROTATED));
+
+    expect(await p.refresh({ ...REJECTED, family: "agent" })).toMatchObject({ accessToken: "agent-a", refreshToken: "agent-r" });
+    expect(await p.refresh({ ...REJECTED, family: "hub" })).toMatchObject({ accessToken: "plugin-a", refreshToken: "plugin-r" });
+  });
+
+  it.each([
+    ["fresh", 3_600_000],
+    ["about to expire", 30_000],
+  ])("no refresh token: another saved token that is %s is returned", async (_name, expiresIn) => {
+    const { refreshToken: _none, ...doc } = renewed(expiresIn);
+    const p = provider(freshStore(doc), scriptedRefresher(() => ROTATED));
+
+    const served = await p.refresh(REJECTED);
+    expect(served.accessToken).toBe("new-a");
+    expect(served.refreshToken).toBeUndefined();
+    await expect(p.refresh({ rejectedAccessToken: "new-a" })).rejects.toThrow(/no refresh token/);
+    await expect(p.refresh()).rejects.toThrow(/no refresh token/);
+  });
+
+  it("another saved token about to expire is renewed; when that fails it is returned, without the in-call retry", async () => {
+    const works = scriptedRefresher(() => ROTATED);
+    expect((await provider(freshStore(renewed(30_000)), works).refresh(REJECTED)).accessToken).toBe("fresh-a");
+    expect(works.calls.map((c) => c.refreshToken)).toEqual(["new-r"]);
+
+    const fails = scriptedRefresher(() => NETWORK_DOWN);
+    const p = provider(freshStore(renewed(30_000)), fails);
+    expect((await p.refresh(REJECTED)).accessToken).toBe("new-a");
+    expect((await p.refresh(REJECTED)).accessToken).toBe("new-a"); // held back by the cooldown, still served
+    expect(fails.calls).toHaveLength(1);
+    await expect(p.refresh({ rejectedAccessToken: "new-a" })).rejects.toBeInstanceOf(LoginRequiredError);
+  });
+
+  it("a dead family: the other saved token is returned while it is valid, then the verdict", async () => {
+    const refresher = scriptedRefresher(() => EXPIRED);
+    const p = provider(freshStore(renewed(30_000)), refresher, { fallbackClientIds: [] });
+    expect((await p.refresh(REJECTED)).accessToken).toBe("new-a");
+    await expect(p.refresh({ rejectedAccessToken: "new-a" })).rejects.toThrow(/no longer valid/);
+    expect(refresher.calls).toHaveLength(1);
+  });
+
+  it("a sign-out or another sign-in while the refresh fails is respected", async () => {
+    const during = (change: (store: MachineCredentialStore) => void) => {
+      const store = freshStore(renewed(30_000));
+      return provider(store, scriptedRefresher(() => {
+        change(store);
+        return NETWORK_DOWN;
+      })).refresh(REJECTED);
+    };
+    await expect(during((store) => fs.rmSync(store.credentialsPath))).rejects.toBeInstanceOf(LoginRequiredError);
+    const other = { ...renewed(3_600_000), accessToken: "other-a", refreshToken: "other-r" };
+    expect(await during((store) => store.write(other))).toMatchObject({ accessToken: "other-a", refreshToken: "other-r" });
+  });
+
+  it("a token another process saves while the refresh of the rejected one fails is returned", async () => {
+    const store = freshStore(collapsedV1());
+    const refresher = scriptedRefresher(() => {
+      store.write(renewed(3_600_000));
+      return { ok: false, reason: "invalid_client" };
+    });
+    expect((await provider(store, refresher).refresh(REJECTED)).accessToken).toBe("new-a");
+    expect(refresher.calls).toHaveLength(1);
+  });
+
+  it("a store that becomes unreadable while the refresh fails: the other token read first is returned, never the rejected one", async () => {
+    const breaking = (doc: MachineCredentials) => {
+      const store = freshStore(doc);
+      return provider(store, scriptedRefresher(() => {
+        fs.writeFileSync(store.credentialsPath, "not a credential file");
+        return NETWORK_DOWN;
+      })).refresh(REJECTED);
+    };
+    expect((await breaking(renewed(30_000))).accessToken).toBe("new-a");
+    await expect(breaking(collapsedV1())).rejects.toThrow();
+  });
+
+  it("a token that expires while its refresh fails is not returned", async () => {
+    let now = NOW;
+    const refresher = scriptedRefresher(() => {
+      now += 31_000;
+      return NETWORK_DOWN;
+    });
+    const p = provider(freshStore(renewed(30_000)), refresher, { clock: () => now });
+    await expect(p.refresh(REJECTED)).rejects.toBeInstanceOf(LoginRequiredError);
+  });
+
+  it("another saved token that has expired is never returned", async () => {
+    const works = scriptedRefresher(() => ROTATED);
+    expect((await provider(freshStore(renewed(-1_000)), works).refresh(REJECTED)).accessToken).toBe("fresh-a");
+
+    const fails = scriptedRefresher(() => NETWORK_DOWN);
+    await expect(provider(freshStore(renewed(-1_000)), fails).refresh(REJECTED)).rejects.toThrow(/retry shortly/);
+    expect(fails.calls).toHaveLength(2); // the attempt and its prompt retry
+  });
+
+  it("an aborted signal rejects with its reason, also when another token is saved", async () => {
+    const p = provider(freshStore(renewed(3_600_000)), scriptedRefresher(() => ROTATED));
+    const signal = AbortSignal.abort(new Error("the user left"));
+    await expect(p.refresh({ ...REJECTED, signal })).rejects.toThrow("the user left");
+
+    const { calls, refresher, sent } = manualRefresher();
+    const controller = new AbortController();
+    const refreshing = provider(freshStore(renewed(30_000)), refresher).refresh({ ...REJECTED, signal: controller.signal });
+    await sent(1);
+    controller.abort(new Error("the user left"));
+    await expect(refreshing).rejects.toThrow("the user left");
+    expect(calls).toHaveLength(1);
+  });
+});

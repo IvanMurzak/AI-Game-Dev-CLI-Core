@@ -568,7 +568,11 @@ async function resolveProjectKey(options: GetOrMintProjectKeyOptions, forceMint:
       // Reactive: the access token was rejected — refresh once and retry with the rotated token.
       let refreshed: MachineCredentials | undefined;
       try {
-        refreshed = await options.credentials.refresh({ family: "plugin", readTimeoutMs: options.readTimeoutMs });
+        refreshed = await options.credentials.refresh({
+          family: "plugin",
+          readTimeoutMs: options.readTimeoutMs,
+          rejectedAccessToken: accessToken,
+        });
       } catch (err) {
         if (isSignInReadTimeout(err)) return noLogin(errorMessage(err), "timeout");
       }

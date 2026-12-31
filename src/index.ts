@@ -262,6 +262,7 @@ export {
 export type {
   MachineCredentialProviderOptions,
   CredentialCallOptions,
+  CredentialRefreshOptions,
   CredentialPlane,
   CredentialFamilyName,
   CredentialTelemetryEvent,
