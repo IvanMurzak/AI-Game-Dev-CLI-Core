@@ -50,6 +50,10 @@ const signIn = (): MachineCredentials => ({
   },
 });
 
+/** One CLI run of the fixture; rejects when the time limit had to end it. */
+const renewOnce = (dir: string, ...mode: string[]) =>
+  promisify(execFile)(process.execPath, [path.join(fixtures, "renew-once.mjs"), dir, ...mode], { timeout: 30_000 });
+
 /** Renews rN to rN+1; the tokens live for an hour. */
 function rotatingServer(): TokenRefresher & { sent: string[] } {
   const sent: string[] = [];
@@ -303,8 +307,7 @@ describe("a renewed token that could not be saved (DEV-1243)", () => {
   it("the timers of the later tries do not keep a finished process alive", { timeout: 40_000 }, async () => {
     const { dir } = setup();
     vi.useRealTimers();
-    const run = promisify(execFile)(process.execPath, [path.join(fixtures, "renew-once.mjs"), dir, "cannot-save"], { timeout: 30_000 });
-    expect((await run).stdout).toBe("r0-access"); // rejects when the timeout had to end it
+    expect((await renewOnce(dir, "cannot-save")).stdout).toBe("r0-access");
   });
 
   it("writeFamily uses a state read before only while the file is unchanged", () => {
@@ -333,27 +336,31 @@ describe.skipIf(process.platform === "win32")("PowerShell hangs while the renewe
     resetPowerShellHostCache();
   });
 
-  /** A store and a host whose calls `from`..`to` hang; `pids` has one line per call. */
-  function setup(from: number, to: number) {
+  /** A store and a host whose calls `from`..`to` hang, and whose writes are slow by `writeSeconds`; `pids` has one line per call. */
+  function setup(from: number, to: number, writeSeconds = 0) {
     const dir = freshDir();
     const pidFile = path.join(dir, "pids");
     const host = path.join(dir, "fake-powershell.sh");
     fs.writeFileSync(
       host,
       `#!/bin/sh\necho $$ >> "${pidFile}"\nn=$(wc -l < "${pidFile}")\n` +
-        `if [ "$n" -ge ${from} ] && [ "$n" -le ${to} ]; then exec sleep 60 >/dev/null 2>&1; fi\nprintf "%s" "$AIGD_DPAPI_IN"\n`,
+        `if [ "$n" -ge ${from} ] && [ "$n" -le ${to} ]; then exec sleep 60 >/dev/null 2>&1; fi\n` +
+        `case "$*" in *::Protect*) sleep ${writeSeconds} ;; esac\nprintf "%s" "$AIGD_DPAPI_IN"\n`,
       { mode: 0o755 },
     );
     process.env[DPAPI_POWERSHELL_HOST_ENV] = host;
     const file = path.join(dir, "credentials.json");
     fs.writeFileSync(file, JSON.stringify(signIn()));
     const provider = new MachineCredentialProvider(new MachineCredentialStore(dir, dpapiCredentialCodec), rotatingServer());
+    const onDisk = () => JSON.parse(fs.readFileSync(file, "utf-8")) as MachineCredentials;
     return {
       dir,
+      file,
       provider,
+      onDisk,
       lockFile: path.join(dir, "credentials.lock"),
       pids: () => fs.readFileSync(pidFile, "utf-8").trim().split("\n").map(Number),
-      refreshToken: () => (JSON.parse(fs.readFileSync(file, "utf-8")) as MachineCredentials).families?.agent?.refreshToken,
+      refreshToken: () => onDisk().families?.agent?.refreshToken,
     };
   }
 
@@ -381,15 +388,15 @@ describe.skipIf(process.platform === "win32")("PowerShell hangs while the renewe
 
   it("the wait for the save ends with the signal, and holds no lock", async () => {
     setDpapiTimeoutsForTests({ call: 1500, warmUp: 5000 });
-    const { dir, lockFile, refreshToken } = setup(2, 3);
+    const { dir, lockFile, pids, refreshToken } = setup(2, 3);
     const controller = new AbortController();
     let heldWhileSaving: boolean | undefined;
     let abortedAt = 0;
     const server = rotatingServer();
     const refresher: TokenRefresher = {
       refresh: (request) => {
-        // The synchronous write blocks the event loop next, so this runs once it gave up.
-        setTimeout(() => {
+        // The third PowerShell is the save after the lock: the second one, under the lock, gave up.
+        void vi.waitFor(() => expect(pids()).toHaveLength(3), { timeout: 10_000, interval: 10 }).then(() => {
           heldWhileSaving = fs.existsSync(lockFile);
           abortedAt = Date.now();
           controller.abort();
@@ -404,14 +411,97 @@ describe.skipIf(process.platform === "win32")("PowerShell hangs while the renewe
     expect(refreshToken()).toBe("r0");
   });
 
+  it("the event loop runs while PowerShell encrypts, inside the lock, and a second call sends no spent token", async () => {
+    const slow = setup(0, 0, 0.5);
+    const server = rotatingServer();
+    const newProvider = () => new MachineCredentialProvider(new MachineCredentialStore(slow.dir, dpapiCredentialCodec), server);
+    const first = newProvider().getAccessToken();
+    await vi.waitFor(() => expect(server.sent).toEqual(["r0"]), { timeout: 10_000, interval: 5 });
+    const second = newProvider().getAccessToken();
+    let ticks = 0;
+    let heldThroughout = true;
+    const timer = setInterval(() => {
+      if (slow.refreshToken() !== "r0") return;
+      ticks++;
+      heldThroughout &&= fs.existsSync(slow.lockFile);
+    }, 10);
+    expect(await first).toBe("a1");
+    clearInterval(timer);
+    expect(ticks).toBeGreaterThan(10);
+    expect(heldThroughout).toBe(true);
+    expect(slow.refreshToken()).toBe("r1");
+    expect(await second).toBe("a1");
+    expect(server.sent).toEqual(["r0"]);
+    expect(fs.existsSync(slow.lockFile)).toBe(false);
+  });
+
+  it.each([
+    ["another sign-in is not overwritten", { agent: { accessToken: "peer-a", refreshToken: "peer-r" } }, "peer-r", "pr0"],
+    ["another family stays, next to the renewed one", { plugin: { accessToken: "p1", refreshToken: "pr1" } }, "r1", "pr1"],
+  ])("saved without the lock while PowerShell encrypts: %s", async (_, theirs, agent, plugin) => {
+    const slow = setup(0, 0, 0.5);
+    const renewal = slow.provider.getAccessToken();
+    await vi.waitFor(() => expect(slow.pids()).toHaveLength(2), { timeout: 10_000, interval: 10 });
+    const document = slow.onDisk();
+    Object.assign(document.families!, theirs);
+    fs.writeFileSync(slow.file, JSON.stringify(document));
+    expect(await renewal).toBe("a1");
+    // On a slow machine the call returns before the save after the lock has ended.
+    await vi.waitFor(
+      () => expect(slow.onDisk().families).toMatchObject({ agent: { refreshToken: agent }, plugin: { refreshToken: plugin } }),
+      { timeout: 10_000 },
+    );
+  });
+
+  it("process.exit while the renewed token is written: it is saved first, and the lock is free", async () => {
+    const saved = setup(2, 2);
+    await renewOnce(saved.dir, "exit-while-saving");
+    expect(saved.refreshToken()).toBe("r0-next");
+    expect(fs.existsSync(saved.lockFile)).toBe(false);
+
+    // Late in the write: the save has the time of a whole call, not what the write left.
+    const late = setup(0, 0, 0.9);
+    await renewOnce(late.dir, "exit-while-saving", "800");
+    expect(late.pids()).toHaveLength(3); // the write was cut off
+    expect(late.refreshToken()).toBe("r0-next");
+
+    const hung = setup(2, 99);
+    await renewOnce(hung.dir, "exit-while-saving");
+    expect(hung.refreshToken()).toBe("r0");
+    expect(fs.existsSync(hung.lockFile)).toBe(false);
+    for (const pid of hung.pids().slice(1)) await vi.waitFor(() => expect(isProcessAlive(pid)).toBe(false), { timeout: 5000 });
+  });
+
+  it("no exit listener is left after the write", async () => {
+    const { dir, provider, refreshToken } = setup(0, 0);
+    await provider.getAccessToken(); // leaves the one that stops PowerShell
+    const before = process.listenerCount("exit");
+    await new MachineCredentialProvider(new MachineCredentialStore(dir, dpapiCredentialCodec), rotatingServer()).refresh();
+    expect(refreshToken()).toBe("r2");
+    expect(process.listenerCount("exit")).toBe(before);
+  });
+
+  it("a sign-out while the renewed token is written revokes that token, not the spent one, and stays signed out", async () => {
+    const { dir, file, provider, pids } = setup(0, 0, 0.5);
+    const renewal = provider.getAccessToken();
+    await vi.waitFor(() => expect(pids()).toHaveLength(2), { timeout: 10_000, interval: 10 });
+    const revoked: string[] = [];
+    const store = new MachineCredentialStore(dir, dpapiCredentialCodec);
+    await signOutMachineWide({ store, revokeToken: (token) => { revoked.push(token); return true; } });
+    expect(await renewal).toBe("a1");
+    expect(revoked).toContain("r1");
+    expect(revoked).not.toContain("r0");
+    expect(fs.existsSync(file)).toBe(false);
+    expect(store.hasUnsavedRenewal).toBe(false);
+  });
+
   it("a CLI that calls process.exit after its command has saved the token, or leaves no PowerShell behind", async () => {
-    const run = (dir: string) => promisify(execFile)(process.execPath, [path.join(fixtures, "renew-once.mjs"), dir]);
     const recovered = setup(2, 2);
-    expect((await run(recovered.dir)).stdout).toBe("r0-access");
+    expect((await renewOnce(recovered.dir)).stdout).toBe("r0-access");
     expect(recovered.refreshToken()).toBe("r0-next");
 
     const hung = setup(2, 99);
-    await run(hung.dir);
+    await renewOnce(hung.dir);
     expect(hung.refreshToken()).toBe("r0"); // not covered: nothing could encrypt it
     const last = hung.pids().at(-1)!;
     expect(last).toBeGreaterThan(0);

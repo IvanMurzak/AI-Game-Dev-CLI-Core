@@ -611,8 +611,9 @@ export class MachineCredentialStore {
   }
 
   /**
-   * @internal Remember a renewed `family` whose write failed, for {@link saveRenewal}. Call it in the
-   * lock hold of the renewal; `state` is what a read in that hold returned.
+   * @internal Remember a renewed `family` until a write of it succeeds, for the reads of this process and for
+   * {@link saveRenewal}. Call it once per renewal, before the write, in the lock hold of the renewal; `state` is what a
+   * read in that hold returned.
    */
   keepRenewal(state: MachineCredentialStoreState, name: string, family: MachineTokenFamily): void {
     if (state.status !== "ok") return;
@@ -667,10 +668,7 @@ export class MachineCredentialStore {
       }
       const bytes = await this.encryptAsync(serialize(credentials), timeLeft());
       const written = await lock.withLock(() => {
-        if (unsavedRenewals.get(key) !== unsaved || !this.fileIs(file)) return false;
-        writeFileAtomicSync(this.credentialsPath, bytes);
-        unsavedRenewals.delete(key);
-        return true;
+        return unsavedRenewals.get(key) === unsaved && this.replaceUnchanged(file, bytes);
       });
       if (written) return;
     }
@@ -753,6 +751,14 @@ export class MachineCredentialStore {
         if (this._decrypting === shared) this._decrypting = undefined;
       }
     }
+  }
+
+  /** Under the lock: write the encrypted document `bytes`, renewals included, unless the file is no longer `file`. */
+  private replaceUnchanged(file: Buffer | undefined, bytes: Buffer): boolean {
+    if (!this.fileIs(file)) return false;
+    writeFileAtomicSync(this.credentialsPath, bytes);
+    unsavedRenewals.delete(this.renewalKey);
+    return true;
   }
 
   /** True while the credential file holds exactly `bytes`. */
@@ -855,6 +861,47 @@ export class MachineCredentialStore {
       ...(options.subject !== undefined ? { subject: options.subject } : {}),
     };
     this.write(document);
+    return document;
+  }
+
+  /**
+   * @internal {@link writeFamily} for a renewed `family`, without blocking the event loop while PowerShell encrypts, for
+   * at most the 20 s of the synchronous call. Call it in the hold of `lock` in which `state` was read, after
+   * {@link keepRenewal}: this process then reads the new tokens meanwhile, and a write that failed is made up for by
+   * {@link saveRenewal}. Throws also when the file is no longer the one `state` was read from: saveRenewal merges the two.
+   *
+   * The old refresh token is spent by now, so a `process.exit` meanwhile does not lose the new one: the exit
+   * waits for a synchronous save and releases the lock. It has the whole 20 s again: PowerShell starts anew. The lock is
+   * refreshed first, so that it does not go stale meanwhile. The later tries of
+   * {@link saveRenewal} have no such protection.
+   */
+  async writeRenewedFamily(
+    name: "agent" | "plugin" | "legacy",
+    family: MachineTokenFamily,
+    state: MachineCredentialStoreState,
+    lock: MachineCredentialLock,
+  ): Promise<MachineCredentials> {
+    if (this._codec !== dpapiCredentialCodec || state.status !== "ok") return this.writeFamily(name, family, { state });
+    const file = fileOfState.get(state);
+    const document = withFamily(state.credentials, name, family);
+    const plaintext = serialize(document);
+    const saveOnExit = (): void => {
+      try {
+        lock.refresh();
+        this.replaceUnchanged(file, this._codec.encrypt(plaintext));
+      } catch {
+        // nothing is left to retry it, and the file is untouched
+      }
+      lock.release();
+    };
+    process.once("exit", saveOnExit);
+    try {
+      if (!this.replaceUnchanged(file, await this.encryptAsync(plaintext, dpapiCallTimeoutMs()))) {
+        throw new Error("the credential file changed while the renewed sign-in was encrypted");
+      }
+    } finally {
+      process.removeListener("exit", saveOnExit);
+    }
     return document;
   }
 
@@ -1047,7 +1094,7 @@ export function isHostStartFailure(err: unknown): boolean {
 
 /**
  * Time budgets (ms) for the DPAPI PowerShell codec: `call` for every synchronous round trip and every
- * read under the credential lock, `warmUp` for the ASYNCHRONOUS warm-up a login commit runs before it takes
+ * read or renewal write under the credential lock, `warmUp` for the ASYNCHRONOUS warm-up a login commit runs before it takes
  * that lock (tried once more, within the `call` budget, when that may help: `prepareCodec`). A read that can wait (`readStateAsync`) has the
  * `warmUp` budget twice.
  *
@@ -1076,7 +1123,7 @@ export function setDpapiTimeoutsForTests(timeoutsMs: typeof DPAPI_TIMEOUTS_MS | 
   dpapiTimeoutsMs = timeoutsMs ?? DPAPI_TIMEOUTS_MS;
 }
 
-/** @internal The budget of one synchronous codec call, and of one read under the credential lock. */
+/** @internal The budget of one synchronous codec call, and of one read or renewal write under the credential lock. */
 export const dpapiCallTimeoutMs = (): number => dpapiTimeoutsMs.call;
 
 /**
