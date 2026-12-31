@@ -499,13 +499,12 @@ export class MachineCredentialProvider {
     const resolved = current === null ? null : this.resolvePlane(current, plane);
     const rejected = options.rejectedAccessToken;
     const alreadyRenewed = (family: MachineTokenFamily) => !!rejected && this.hasOtherLiveToken(family, rejected);
-    if (current && resolved && alreadyRenewed(resolved.family)) {
-      if (!resolved.family.refreshToken || !this.shouldRefresh(resolved.family)) {
-        options.signal?.throwIfAborted();
-        return this.servedDocument(current, resolved.family);
-      }
+    const renewable = !!resolved?.family.refreshToken;
+    if (current && resolved && alreadyRenewed(resolved.family) && !(renewable && this.shouldRefresh(resolved.family))) {
+      options.signal?.throwIfAborted();
+      return this.servedDocument(current, resolved.family);
     }
-    if (!current || !resolved?.family.refreshToken) {
+    if (!current || !resolved || !renewable) {
       throw new LoginRequiredError("no refresh token");
     }
 
